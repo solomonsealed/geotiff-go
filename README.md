@@ -1,0 +1,168 @@
+# geotiff-go
+
+A pure-Go GeoTIFF and Cloud Optimized GeoTIFF reader and writer. It has no cgo, so
+it builds for `GOOS=js GOARCH=wasm`, `wasip1`, Cloudflare Workers and static
+binaries.
+
+- **Reads** classic TIFF and BigTIFF in both byte orders: tiles and strips, every
+  IFD (overviews and masks), `int8` to `int64`, `uint8` to `uint64`, `float32` and
+  `float64`, chunky and planar layouts, NONE, Deflate, LZW, PackBits, ZSTD and LZMA,
+  predictors 2 and 3, GeoKeys, and GDAL's nodata and metadata tags. It reads from any
+  [zarr-go](https://github.com/solomonsealed/zarr-go) store: local files, HTTP, S3,
+  R2 and Workers bindings.
+- **Writes** COGs in GDAL's layout, streaming, in bounded memory, to any output that
+  can patch its start. Overviews are supplied by the caller or built with nearest,
+  average or mode resampling.
+- **Validates** COGs with a port of GDAL's `validate_cloud_optimized_geotiff.py`.
+
+It is checked against GDAL, the way zarr-go is checked against zarr-python:
+
+```
+consistency: 1224 files, 1866 IFDs, 8708 block offsets and sizes, 1851 images and 5553 windows (20482664 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
+consistency: 1140 files validated by both validators, 223 messages identical
+consistency: 572 COGs written, 356 byte-identical to GDAL's, 216 value-identical, 572 passed both validators
+consistency: 244 built overview levels compared, 244 identical
+consistency: GeoKeys identical for 15446 EPSG codes
+```
+
+Those lines compare against GDAL 3.12.2, through rasterio 1.5.2 and rio-cogeo 7.0.4,
+and GDAL's validator from GDAL 3.10.1. See [consistency](consistency/README.md).
+
+```sh
+go get github.com/solomonsealed/geotiff-go
+```
+
+## Reading
+
+```go
+import (
+	geotiff "github.com/solomonsealed/geotiff-go"
+	"github.com/solomonsealed/zarr-go/httpstore"
+)
+
+st := httpstore.NewS3(httpstore.S3Config{Bucket: "my-bucket", Region: "auto", Endpoint: r2, Anonymous: true}, nil)
+f, err := geotiff.Open(ctx, st, "dem/10TET.tif", nil)
+
+img := f.Main()                 // full resolution
+img.Width(), img.Height(), img.Bands()
+img.DataType()                  // "float32", as zarr-go names it
+img.TileSize()                  // 512, 512
+gt, ok := img.Transform()       // [6]float64 in GDAL's order
+code, ok := img.EPSG()          // 32610, true
+img.GeoKeys()                   // the parsed directory, for anything else
+value, ok := img.NoData()       // NaN, true
+ovs := f.Overviews(img)         // largest first
+mask := img.Mask()              // the internal mask, or nil
+
+nd, err := img.Read(ctx, geotiff.Window{Col: 1024, Row: 2048, Width: 512, Height: 512}, nil)
+// nd is a *zarr.NDArray shaped (band, y, x), whatever the file's interleave.
+```
+
+`Open` makes one ranged request of 16 KiB, which holds every IFD of a file with
+GDAL's layout. Other files take more. A read then fetches the tile offset and size
+arrays once, and only the tiles it touches, merging nearby ones into one request.
+
+A Worker may read URLs its users give it, so a malformed file gets an error, never a
+panic or an allocation past `Options.Limits`. In WebAssembly the default limits fit a
+Worker's 128 MB, because an allocation Go can't satisfy there kills the runtime.
+
+## Writing
+
+The caller supplies pixels by level and window:
+
+```go
+spec := cog.Spec{
+	Width: 40000, Height: 40000, Bands: 1, DataType: "float32",
+	BlockSize: 512, Compress: cog.Deflate, Level: 6, Predictor: cog.FloatingPoint,
+	NoData: math.NaN(), EPSG: 32610, Transform: gt,
+	Metadata:  map[string]string{"SOURCE": "icechunk-utm v2026.10"},
+	Overviews: cog.Overviews{Resampling: cog.Average},
+}
+err = cog.Write(ctx, out, spec, src)
+report, err := cog.Validate(ctx, st, "dem/10TET.tif", &cog.ValidateOptions{Full: true})
+```
+
+```go
+// Source gives the writer pixels. Level 0 is full resolution. Levels returns the
+// overview sizes the source can supply, or nil to have the writer build them.
+type Source interface {
+	Levels() []Size
+	Read(ctx context.Context, level int, w geotiff.Window) (*zarr.NDArray, error)
+}
+
+// Output is forward-only, plus one patch of the reserved header region at the end.
+type Output interface {
+	io.Writer
+	PatchStart(offset int, b []byte) error
+}
+```
+
+`cog.NewImageSource` makes a `Source` from an open image, `cog.SpecFromImage` a `Spec`
+from one, and `cog.NewFileOutput` an `Output` on a file. Optional interfaces add a
+mask (`MaskSource`) and one-band reads (`BandSource`).
+
+Option names and defaults follow GDAL's COG driver: 512-pixel tiles, LZW, no
+predictor, and overviews used if supplied and otherwise built. There are two
+exceptions, so that nothing silently differs from GDAL:
+
+- **Overview resampling must be given** when overviews are built. GDAL's default is
+  CUBIC, which this library doesn't have.
+- **BigTIFF follows the worst-case size**, with every tile uncompressed. GDAL's default
+  doesn't choose BigTIFF for compressed output.
+
+### Memory
+
+Write reserves the header region, writes tiles in file order holding one row of tiles
+at a time, then patches the header. If it must build overviews, it reads full
+resolution once to build them into a temporary store (`Overviews.Temp`, memory by
+default) and again to write it. Supplied overviews cost neither.
+
+Measured with `internal/memcheck` in WebAssembly under Node, with a 64 MiB Go memory
+limit, one tile encoded at a time and a stand-in for an R2 multipart upload. This is
+memory Go took from the host, which in a Worker counts against 128 MB; a Worker itself
+was not measured.
+
+| Write | Peak |
+|---|---|
+| 1.34 GiB COG, NONE, supplied overviews, whole rows | 108 MiB |
+| The same with `ReadTiles: 8` | 66 MiB |
+| 12000 x 12000 `uint16`, Deflate, LZW or ZSTD, supplied, `ReadTiles: 8` | 61 to 75 MiB |
+| 12000 x 12000 `uint16`, Deflate, overviews built with average, temp store outside Go, `ReadTiles: 8` | 75 MiB |
+| 20000 x 8000 `float32`, Deflate, overviews built with average, temp store outside Go, `ReadTiles: 8` | 118 MiB |
+
+Each level holds a row of its tiles while building, so wide images use the most, and
+the default temporary store is memory: in a Worker, set `Overviews.Temp` to R2.
+
+Reading a COG takes about 140 KB of gzipped WebAssembly on top of zarr-go, and writing
+and validating about 315 KB more, of which 116 KB is the EPSG table.
+
+## Packages
+
+| Package | Contents |
+|---|---|
+| `geotiff` | `Open`, `File`, `Image`, window reads |
+| `geotiff/codec` | The compression registry and the predictors |
+| `geotiff/geokeys` | GeoKey directories, with GeoTIFF 1.0 and 1.1 names, and the keys GDAL writes for an EPSG code |
+| `geotiff/cog` | `Write`, `Validate`, the layout planner |
+| `geotiff/cog/overview` | Resampling, matched to GDAL |
+| `cmd/geotiff` | A CLI: `info`, `validate`, `read`, `translate` |
+| `examples/worker` | A Cloudflare Worker reading a COG from R2 |
+
+## What it doesn't do
+
+Reprojection, JPEG, WebP, LERC, JPEG XL, CCITT and old-style JPEG, odd bit depths,
+16-bit floats, complex types, YCbCr, cubic and bilinear resampling, editing a COG in
+place, palettes when writing, and vector data. A valid file it can't decode opens, and
+its `Read` returns `ErrUnsupported`.
+
+Byte-identical output needs a codec Go can match, so Deflate, ZSTD and LZMA tiles
+differ from GDAL's in their bytes, and decode to the same values.
+
+## Licence
+
+MIT, copyright Lucas Bradley. The LZW and PackBits encoders and the floating-point
+predictor are ports of libtiff and keep its notice in their files. `cog.Validate` is a
+port of GDAL's validator, and `cog/overview` follows GDAL's resampling; GDAL is MIT.
+`geokeys/epsg.txt.gz` holds values from the EPSG Dataset, under its
+[terms of use](https://epsg.org/terms-of-use.html). Their notices are in
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

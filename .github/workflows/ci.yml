@@ -1,0 +1,102 @@
+name: ci
+
+# A pull request's commits run once, as the pull request; a push to any branch
+# would run them twice.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+# A newer push to a pull request cancels the run it supersedes; every commit to
+# main is tested.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)"
+      # Includes the replay of the recorded GDAL answers (consistency/).
+      - run: go test -race -timeout 30m ./...
+      - run: GOOS=js GOARCH=wasm go build ./...
+      - run: GOOS=wasip1 GOARCH=wasm go build ./...
+      - run: cd examples/worker && ./build.sh
+
+  fuzz:
+    # A short run of every target, to catch what a change breaks at once.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          for t in FuzzOpen FuzzRead FuzzValidate; do
+            go test . -run XXX -fuzz "^$t\$" -fuzztime 45s
+          done
+          for t in FuzzDecodeLZW FuzzDecodePackBits FuzzDecodeDeflate FuzzDecodeZSTD FuzzDecodeLZMA FuzzRoundTrip FuzzPredictor; do
+            go test ./codec/ -run XXX -fuzz "^$t\$" -fuzztime 45s
+          done
+          go test ./geokeys/ -run XXX -fuzz '^FuzzParse$' -fuzztime 45s
+
+  consistency:
+    # Live comparison with GDAL (see consistency/README.md), on arm64 macOS, where the
+    # corpus and its recordings were made. Every run replays the recordings in the test
+    # job; this one asks today's rasterio and Homebrew GDAL, so it runs weekly and by
+    # hand, where a failure means GDAL changed rather than that a commit broke something.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: brew install gdal
+      - run: python -m venv .venv && .venv/bin/pip install -r consistency/requirements.txt
+      # GDAL's Python bindings are installed for Homebrew's Python, not under GDAL's
+      # prefix: find the interpreter that imports them.
+      - run: |
+          for p in "$(brew --prefix)"/bin/python3.*; do
+            if "$p" -c 'from osgeo import gdal' 2>/dev/null; then
+              echo "GEOTIFF_GDAL_PYTHON=$p" >> "$GITHUB_ENV"
+              "$p" -c 'from osgeo import gdal; print("GDAL", gdal.__version__)'
+              exit 0
+            fi
+          done
+          echo "no Homebrew Python imports osgeo" >&2
+          exit 1
+        shell: bash
+      - run: |
+          GEOTIFF_PYTHON=.venv/bin/python \
+          go test ./consistency/ -timeout 30m -v 2>&1 | tail -40
+        shell: bash
+
+  size:
+    # What a Worker gains, recorded with each run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: cd examples/worker && ./build.sh

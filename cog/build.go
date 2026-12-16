@@ -1,0 +1,570 @@
+package cog
+
+import (
+	"context"
+	"fmt"
+
+	geotiff "github.com/solomonsealed/geotiff-go"
+	"github.com/solomonsealed/geotiff-go/cog/overview"
+	zarr "github.com/solomonsealed/zarr-go"
+)
+
+// buildStepRows is how many destination rows a level builds at a time. Results don't
+// depend on it; a smaller step holds fewer source rows.
+const buildStepRows = 32
+
+// builder is the first pass of a write that builds its overviews. It reads full
+// resolution once and sends rows down the levels, each built from the one above as
+// GDAL does. Each level holds only the few source rows it still needs and the row of
+// tiles it is filling, and encoded tiles go to a temporary store until the second
+// pass copies them out, in file order.
+type builder struct {
+	w      *writer
+	temp   zarr.WritableStore
+	prefix string
+	seg    int
+	levels []*buildLevel // [0] builds level 1
+	alpha  int           // the band that masks the others, or -1
+}
+
+// alphaBand returns the band GDAL takes as the bands' mask: an alpha band, the second
+// of two or the fourth of four. An explicit mask comes first.
+func alphaBand(s *Spec, p *plan) int {
+	if s.Mask {
+		return -1
+	}
+	extras := p.extraSamples()
+	if len(extras) == 0 || (extras[len(extras)-1] != 1 && extras[len(extras)-1] != 2) {
+		return -1
+	}
+	if (s.Bands == 2 || s.Bands == 4) && (s.DataType == "uint8" || s.DataType == "uint16") {
+		return s.Bands - 1
+	}
+	return -1
+}
+
+// buildLevel builds one overview level from the rows of the level above.
+type buildLevel struct {
+	index    int // the plan's level
+	step     *overview.Step
+	maskStep *overview.Step
+	srcW     int
+	img      *tiffImage
+	mask     *tiffImage
+
+	next   int // the next destination row to build
+	in     *rowBuffer
+	stream []*tempStream // one per band for planar, otherwise one
+
+	// The row of tiles being filled.
+	pending     [][]byte
+	pendingMask []byte
+	pendingRow  int
+}
+
+// rowBuffer holds consecutive rows of a level, one plane per band.
+type rowBuffer struct {
+	width  int
+	size   int
+	start  int
+	end    int
+	planes [][]byte
+	mask   []byte
+}
+
+func (r *rowBuffer) push(rows int, planes [][]byte, mask []byte) {
+	for b := range r.planes {
+		r.planes[b] = append(r.planes[b], planes[b]...)
+	}
+	if mask != nil {
+		r.mask = append(r.mask, mask...)
+	}
+	r.end += rows
+}
+
+// drop forgets the rows before y.
+func (r *rowBuffer) drop(y int) {
+	if y <= r.start {
+		return
+	}
+	n := y - r.start
+	for b := range r.planes {
+		cut := min(n*r.width*r.size, len(r.planes[b]))
+		r.planes[b] = r.planes[b][:copy(r.planes[b], r.planes[b][cut:])]
+	}
+	if r.mask != nil {
+		cut := min(n*r.width, len(r.mask))
+		r.mask = r.mask[:copy(r.mask, r.mask[cut:])]
+	}
+	r.start = y
+}
+
+// tempStream holds a level's encoded tiles as a sequence of objects.
+type tempStream struct {
+	b    *builder
+	base string
+	buf  []byte
+	keys []string
+
+	// For reading back.
+	cur     []byte
+	nextKey int
+}
+
+func (t *tempStream) write(ctx context.Context, data []byte) error {
+	if t.buf == nil {
+		t.buf = make([]byte, 0, t.b.seg)
+	}
+	t.buf = append(t.buf, data...)
+	if len(t.buf) >= t.b.seg {
+		return t.flush(ctx)
+	}
+	return nil
+}
+
+func (t *tempStream) flush(ctx context.Context) error {
+	if len(t.buf) == 0 {
+		return nil
+	}
+	key := fmt.Sprintf("%s/%06d", t.base, len(t.keys))
+	if err := t.b.temp.Set(ctx, key, t.buf); err != nil {
+		return fmt.Errorf("cog: writing temporary overview tiles: %w", err)
+	}
+	t.keys = append(t.keys, key)
+	t.buf = t.buf[:0]
+	return nil
+}
+
+// release lets go of the write buffer once a stream is complete.
+func (t *tempStream) release() { t.buf = nil }
+
+// read returns the next n bytes, which stay valid until the next call.
+func (t *tempStream) read(ctx context.Context, n int) ([]byte, error) {
+	var out []byte
+	for {
+		if len(t.cur) >= n && out == nil {
+			d := t.cur[:n]
+			t.cur = t.cur[n:]
+			return d, nil
+		}
+		// A tile can cross objects.
+		if len(t.cur) > 0 {
+			take := min(n-len(out), len(t.cur))
+			out = append(out, t.cur[:take]...)
+			t.cur = t.cur[take:]
+			if len(out) == n {
+				return out, nil
+			}
+		}
+		if t.nextKey >= len(t.keys) {
+			return nil, fmt.Errorf("cog: temporary overview tiles ran out")
+		}
+		data, ok, err := t.b.temp.Get(ctx, t.keys[t.nextKey], zarr.ByteRange{})
+		if err != nil {
+			return nil, fmt.Errorf("cog: reading temporary overview tiles: %w", err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("cog: temporary object %s is gone", t.keys[t.nextKey])
+		}
+		// An object is deleted as soon as it is read, so the store's use falls
+		// as the file grows.
+		if err := t.b.temp.Delete(ctx, t.keys[t.nextKey]); err != nil {
+			return nil, fmt.Errorf("cog: deleting a temporary object: %w", err)
+		}
+		t.keys[t.nextKey] = ""
+		t.nextKey++
+		t.cur = data
+		if n == 0 {
+			return nil, nil
+		}
+	}
+}
+
+func newBuilder(w *writer) (*builder, error) {
+	s := w.spec
+	b := &builder{w: w, temp: s.Overviews.Temp, prefix: s.Overviews.TempPrefix, seg: s.Overviews.TempSegment}
+	if b.temp == nil {
+		b.temp = zarr.NewMemoryStore()
+	}
+	if b.seg <= 0 {
+		b.seg = 2 << 20
+	}
+	if b.prefix == "" {
+		b.prefix = "geotiff-cog-tmp"
+	}
+	srcW, srcH := s.Width, s.Height
+	planar := w.plan.levels[0].image.planar
+	for i := 1; i < len(w.plan.levels); i++ {
+		l := w.plan.levels[i]
+		params := overview.Params{
+			Method:    s.Overviews.Resampling,
+			DataType:  s.DataType,
+			SrcWidth:  srcW,
+			SrcHeight: srcH,
+			DstWidth:  l.image.width,
+			DstHeight: l.image.height,
+			Bands:     s.Bands,
+			NoData:    overviewNoData(s.NoData),
+
+			FusedArithmetic: s.Overviews.FusedArithmetic,
+		}
+		step, err := overview.New(params)
+		if err != nil {
+			return nil, err
+		}
+		lvl := &buildLevel{index: i, step: step, srcW: srcW, img: l.image, mask: l.mask}
+		if l.mask != nil {
+			params.DataType = "uint8"
+			params.NoData = nil
+			params.IsMask = true
+			params.Bands = 1
+			if lvl.maskStep, err = overview.New(params); err != nil {
+				return nil, err
+			}
+		}
+		n := 1
+		if planar {
+			n = l.image.bands
+		}
+		for k := range n {
+			lvl.stream = append(lvl.stream, &tempStream{b: b, base: fmt.Sprintf("%s/%d/%d", b.prefix, i, k)})
+		}
+		b.levels = append(b.levels, lvl)
+		srcW, srcH = l.image.width, l.image.height
+	}
+	return b, nil
+}
+
+// run is the first pass. A planar image with a BandSource runs once per band, holding
+// one band in memory; otherwise one run reads all the bands.
+func (b *builder) run(ctx context.Context) error {
+	w := b.w
+	_, bandSource := w.src.(BandSource)
+	b.alpha = alphaBand(w.spec, w.plan)
+	// An alpha band is the other bands' mask, so they can't go one at a time.
+	if w.plan.levels[0].image.planar && bandSource && b.alpha < 0 {
+		for band := range w.spec.Bands {
+			if err := b.runBands(ctx, []int{band}); err != nil {
+				return err
+			}
+		}
+	} else {
+		bands := make([]int, w.spec.Bands)
+		for i := range bands {
+			bands[i] = i
+		}
+		if err := b.runBands(ctx, bands); err != nil {
+			return err
+		}
+	}
+	for _, lvl := range b.levels {
+		for _, st := range lvl.stream {
+			if err := st.flush(ctx); err != nil {
+				return err
+			}
+			st.release()
+		}
+		lvl.in, lvl.pending, lvl.pendingMask = nil, nil, nil
+	}
+	return nil
+}
+
+func (b *builder) runBands(ctx context.Context, bands []int) error {
+	w := b.w
+	s := w.spec
+	size := w.plan.dt.Size
+	for _, lvl := range b.levels {
+		lvl.next = 0
+		lvl.in = &rowBuffer{width: lvl.srcW, size: size, planes: make([][]byte, len(bands))}
+		lvl.pending = make([][]byte, len(bands))
+		lvl.pendingMask, lvl.pendingRow = nil, 0
+		if lvl.mask != nil {
+			lvl.in.mask = []byte{}
+		}
+	}
+	// One read holds about as much as the second pass's reads will.
+	rowsPerRead := s.BlockSize
+	if s.ReadTiles > 0 {
+		rowsPerRead = max(2*buildStepRows, min(rowsPerRead, s.ReadTiles*s.BlockSize*s.BlockSize/s.Width))
+	}
+	for y := 0; y < s.Height; y += rowsPerRead {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		h := min(rowsPerRead, s.Height-y)
+		win := geotiff.Window{Row: y, Width: s.Width, Height: h}
+		planes := make([][]byte, len(bands))
+		if len(bands) == 1 && s.Bands > 1 {
+			data, err := w.readPixels(0, bands[0], win)
+			if err != nil {
+				return err
+			}
+			planes[0] = data
+		} else {
+			data, err := w.readPixels(0, -1, win)
+			if err != nil {
+				return err
+			}
+			plane := h * s.Width * size
+			for i := range bands {
+				planes[i] = data[i*plane : (i+1)*plane]
+			}
+		}
+		var mask []byte
+		if w.plan.levels[1].mask != nil {
+			var err error
+			if mask, err = w.readMask(0, win); err != nil {
+				return err
+			}
+		}
+		// Feed the levels a little at a time, so that they hold few rows.
+		const feedRows = 2 * buildStepRows
+		for r := 0; r < h; r += feedRows {
+			n := min(feedRows, h-r)
+			part := make([][]byte, len(planes))
+			for i, plane := range planes {
+				part[i] = plane[r*s.Width*size : (r+n)*s.Width*size]
+			}
+			var partMask []byte
+			if mask != nil {
+				partMask = mask[r*s.Width : (r+n)*s.Width]
+			}
+			if err := b.feed(ctx, 0, bands, n, part, partMask); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// feed gives rows to a level, which builds what it can and feeds the next level.
+func (b *builder) feed(ctx context.Context, k int, bands []int, rows int, planes [][]byte, mask []byte) error {
+	lvl := b.levels[k]
+	lvl.in.push(rows, planes, mask)
+	size := b.w.plan.dt.Size
+	img := lvl.img
+	for lvl.next < img.height {
+		dy0 := lvl.next
+		tileEnd := min((dy0/img.tileH+1)*img.tileH, img.height)
+		dy1 := min(dy0+buildStepRows, tileEnd)
+		y0, y1 := lvl.step.SourceRows(dy0, dy1)
+		if lvl.in.end < y1 {
+			return nil // it needs more rows
+		}
+		srcOff := (y0 - lvl.in.start) * lvl.srcW * size
+		srcLen := (y1 - y0) * lvl.srcW * size
+		var srcMask []byte
+		if lvl.in.mask != nil {
+			off := (y0 - lvl.in.start) * lvl.srcW
+			srcMask = lvl.in.mask[off : off+(y1-y0)*lvl.srcW]
+		}
+		dstPlanes := make([][]byte, len(bands))
+		alphaMask := alphaRows(b.alpha, bands, lvl.in.planes, srcOff, srcLen, size)
+		err := parallel(ctx, len(bands), b.w.concurrency, func(i int) error {
+			dst := make([]byte, (dy1-dy0)*img.width*size)
+			// An alpha band masks itself too.
+			mask := srcMask
+			if alphaMask != nil {
+				mask = alphaMask
+			}
+			if err := lvl.step.Resample(dst, dy0, dy1, lvl.in.planes[i][srcOff:srcOff+srcLen], mask); err != nil {
+				return err
+			}
+			dstPlanes[i] = dst
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		var dstMask []byte
+		if lvl.mask != nil {
+			dstMask = make([]byte, (dy1-dy0)*img.width)
+			if err := lvl.maskStep.Resample(dstMask, dy0, dy1, srcMask, nil); err != nil {
+				return err
+			}
+		}
+		if lvl.pendingRow == 0 && dy0%img.tileH == 0 {
+			for i := range lvl.pending {
+				if lvl.pending[i] == nil {
+					lvl.pending[i] = make([]byte, 0, img.tileH*img.width*size)
+				}
+				lvl.pending[i] = lvl.pending[i][:0]
+			}
+			if lvl.mask != nil {
+				if lvl.pendingMask == nil {
+					lvl.pendingMask = make([]byte, 0, img.tileH*img.width)
+				}
+				lvl.pendingMask = lvl.pendingMask[:0]
+			}
+		}
+		for i := range lvl.pending {
+			lvl.pending[i] = append(lvl.pending[i], dstPlanes[i]...)
+		}
+		if lvl.mask != nil {
+			lvl.pendingMask = append(lvl.pendingMask, dstMask...)
+		}
+		lvl.pendingRow += dy1 - dy0
+		lvl.next = dy1
+		if dy1 == tileEnd {
+			if err := b.encodeRow(ctx, lvl, bands, dy1-lvl.pendingRow, dy1, lvl.pending, lvl.pendingMask); err != nil {
+				return err
+			}
+			lvl.pendingRow = 0
+		}
+		if dy1 < img.height {
+			nextY0, _ := lvl.step.SourceRows(dy1, min(dy1+buildStepRows, min((dy1/img.tileH+1)*img.tileH, img.height)))
+			lvl.in.drop(nextY0)
+		} else {
+			lvl.in.drop(lvl.in.end)
+		}
+		if k+1 < len(b.levels) {
+			if err := b.feed(ctx, k+1, bands, dy1-dy0, dstPlanes, dstMask); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// alphaRows returns source rows of the alpha band as a mask: one byte per pixel, not
+// zero where the pixel is valid.
+func alphaRows(alpha int, bands []int, planes [][]byte, off, n, size int) []byte {
+	if alpha < 0 {
+		return nil
+	}
+	for i, band := range bands {
+		if band != alpha {
+			continue
+		}
+		rows := planes[i][off : off+n]
+		if size == 1 {
+			return rows
+		}
+		mask := make([]byte, n/size)
+		for p := range mask {
+			for _, c := range rows[p*size : (p+1)*size] {
+				mask[p] |= c
+			}
+		}
+		return mask
+	}
+	return nil
+}
+
+// encodeRow encodes a row of tiles of an overview into its temporary stream.
+func (b *builder) encodeRow(ctx context.Context, lvl *buildLevel, bands []int, dy0, dy1 int, planes [][]byte, mask []byte) error {
+	img := lvl.img
+	size := b.w.plan.dt.Size
+	y := dy0 / img.tileH
+	win := geotiff.Window{Row: dy0, Width: img.width, Height: dy1 - dy0}
+	level := b.w.spec.Level
+	if img.planar {
+		for i, band := range bands {
+			tiles := make([][]byte, img.across)
+			err := parallel(ctx, img.across, b.w.concurrency, func(x int) error {
+				t, err := encodeTile(img, size, band, planes[i], win, x, y, level)
+				tiles[x] = t
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			for x, t := range tiles {
+				img.counts[blockIndex(img, x, y, band)] = uint64(len(t))
+				if err := lvl.stream[band].write(ctx, t); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	data := planes[0]
+	if len(planes) > 1 {
+		data = make([]byte, 0, len(planes)*len(planes[0]))
+		for _, p := range planes {
+			data = append(data, p...)
+		}
+	}
+	tiles := make([][]byte, img.across)
+	var masks [][]byte
+	if lvl.mask != nil {
+		masks = make([][]byte, img.across)
+	}
+	err := parallel(ctx, img.across, b.w.concurrency, func(x int) error {
+		t, err := encodeTile(img, size, -1, data, win, x, y, level)
+		if err != nil {
+			return err
+		}
+		tiles[x] = t
+		if lvl.mask != nil {
+			m, err := encodeMaskTile(lvl.mask, mask, win, x, y)
+			if err != nil {
+				return err
+			}
+			masks[x] = m
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for x, t := range tiles {
+		index := y*img.across + x
+		img.counts[index] = uint64(len(t))
+		if err := lvl.stream[0].write(ctx, t); err != nil {
+			return err
+		}
+		if lvl.mask != nil {
+			lvl.mask.counts[index] = uint64(len(masks[x]))
+			if err := lvl.stream[0].write(ctx, masks[x]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// copyBuilt is the second pass for one overview level: it copies the encoded tiles
+// out of the temporary store with their leaders and trailers.
+func (w *writer) copyBuilt(level int) error {
+	lvl := w.builder.levels[level-1]
+	img := lvl.img
+	for k, st := range lvl.stream {
+		for y := range img.down {
+			for x := range img.across {
+				index := blockIndex(img, x, y, k)
+				t, err := st.read(w.ctx, int(img.counts[index]))
+				if err != nil {
+					return err
+				}
+				if err := w.emit(img, index, t); err != nil {
+					return err
+				}
+				if lvl.mask != nil {
+					mi := y*img.across + x
+					m, err := st.read(w.ctx, int(lvl.mask.counts[mi]))
+					if err != nil {
+						return err
+					}
+					if err := w.emit(lvl.mask, mi, m); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// cleanup deletes what is left of the temporary objects.
+func (b *builder) cleanup(ctx context.Context) {
+	for _, lvl := range b.levels {
+		for _, st := range lvl.stream {
+			for _, k := range st.keys {
+				if k != "" {
+					b.temp.Delete(context.WithoutCancel(ctx), k)
+				}
+			}
+		}
+	}
+}

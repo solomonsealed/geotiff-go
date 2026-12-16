@@ -1,0 +1,8 @@
+{
+  "name": "geotiff-go-example",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-10-01",
+  "r2_buckets": [{ "binding": "COGS", "bucket_name": "cogs" }],
+  "rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false }],
+  "no_bundle": false
+}

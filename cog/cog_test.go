@@ -1,0 +1,753 @@
+package cog
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	geotiff "github.com/solomonsealed/geotiff-go"
+	"github.com/solomonsealed/geotiff-go/geokeys"
+	zarr "github.com/solomonsealed/zarr-go"
+)
+
+// ramp is a Source of generated pixels. It counts its reads.
+type ramp struct {
+	width, height, bands int
+	dt                   zarr.DataType
+	reads                atomic.Int64
+	maxRead              atomic.Int64
+	levels               []Size
+	mask                 bool
+}
+
+func newRamp(t testing.TB, w, h, bands int, dt string) *ramp {
+	t.Helper()
+	d, err := zarr.ParseDataType(dt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &ramp{width: w, height: h, bands: bands, dt: d}
+}
+
+func (r *ramp) Levels() []Size { return r.levels }
+
+func (r *ramp) sizeOf(level int) (int, int) {
+	if level == 0 {
+		return r.width, r.height
+	}
+	l := r.levels[level-1]
+	return l.Width, l.Height
+}
+
+func (r *ramp) Read(_ context.Context, level int, w geotiff.Window) (*zarr.NDArray, error) {
+	r.reads.Add(1)
+	lw, lh := r.sizeOf(level)
+	if w.Col < 0 || w.Row < 0 || w.Col+w.Width > lw || w.Row+w.Height > lh {
+		return nil, fmt.Errorf("window %+v outside level %d of %d x %d", w, level, lw, lh)
+	}
+	n := r.bands * w.Width * w.Height * r.dt.Size
+	for {
+		cur := r.maxRead.Load()
+		if int64(n) <= cur || r.maxRead.CompareAndSwap(cur, int64(n)) {
+			break
+		}
+	}
+	out := make([]byte, n)
+	i := 0
+	for b := range r.bands {
+		for y := w.Row; y < w.Row+w.Height; y++ {
+			for x := w.Col; x < w.Col+w.Width; x++ {
+				v := uint64(x*3+y*5+b*7+level) % 251
+				for k := range r.dt.Size {
+					out[i] = byte(v >> (8 * k))
+					i++
+				}
+			}
+		}
+	}
+	return &zarr.NDArray{Shape: []uint64{uint64(r.bands), uint64(w.Height), uint64(w.Width)}, DataType: r.dt, Data: out}, nil
+}
+
+func (r *ramp) ReadMask(_ context.Context, level int, w geotiff.Window) (*zarr.NDArray, error) {
+	out := make([]byte, w.Width*w.Height)
+	for i := range out {
+		if (w.Row+i/w.Width)%5 != 0 {
+			out[i] = 255
+		}
+	}
+	return &zarr.NDArray{Shape: []uint64{1, uint64(w.Height), uint64(w.Width)}, DataType: maskType, Data: out}, nil
+}
+
+func write(t *testing.T, s Spec, src Source) []byte {
+	t.Helper()
+	var out Buffer
+	if err := Write(context.Background(), &out, s, src); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func open(t *testing.T, data []byte) (*geotiff.File, zarr.Store) {
+	t.Helper()
+	st := zarr.NewMemoryStore()
+	st.Set(context.Background(), "f.tif", data)
+	f, err := geotiff.Open(context.Background(), st, "f.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, st
+}
+
+// The zero Spec takes GDAL's defaults: LZW, 512-pixel tiles and no predictor.
+func TestZeroSpecDefaults(t *testing.T) {
+	src := newRamp(t, 100, 100, 1, "uint8")
+	f, _ := open(t, write(t, Spec{Width: 100, Height: 100, Bands: 1, DataType: "uint8"}, src))
+	img := f.Main()
+	if img.Compression() != 5 {
+		t.Errorf("compression %d, want LZW", img.Compression())
+	}
+	if w, h := img.TileSize(); w != 512 || h != 512 {
+		t.Errorf("tile size %d x %d", w, h)
+	}
+	if img.Predictor() != 1 {
+		t.Errorf("predictor %d", img.Predictor())
+	}
+	if f.BigTIFF() {
+		t.Error("BigTIFF")
+	}
+	if len(img.Overviews()) != 0 {
+		t.Errorf("%d overviews for an image that fits a tile", len(img.Overviews()))
+	}
+}
+
+func TestResamplingMustBeGiven(t *testing.T) {
+	src := newRamp(t, 1000, 700, 1, "uint8")
+	err := Write(context.Background(), &Buffer{}, Spec{Width: 1000, Height: 700, Bands: 1, DataType: "uint8"}, src)
+	if !errors.Is(err, ErrSpec) || !strings.Contains(err.Error(), "Resampling") {
+		t.Errorf("got %v", err)
+	}
+	// With no overviews to build, it needs none.
+	if err := Write(context.Background(), &Buffer{}, Spec{Width: 1000, Height: 700, Bands: 1, DataType: "uint8", Overviews: Overviews{Mode: OverviewsNone}}, src); err != nil {
+		t.Errorf("OverviewsNone: %v", err)
+	}
+}
+
+func TestBadSpecs(t *testing.T) {
+	src := newRamp(t, 16, 16, 1, "uint8")
+	good := Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16}
+	for name, change := range map[string]func(*Spec){
+		"no width":      func(s *Spec) { s.Width = 0 },
+		"no height":     func(s *Spec) { s.Height = -1 },
+		"no bands":      func(s *Spec) { s.Bands = 0 },
+		"too many":      func(s *Spec) { s.Bands = 70000 },
+		"data type":     func(s *Spec) { s.DataType = "complex64" },
+		"block":         func(s *Spec) { s.BlockSize = 17 },
+		"compress":      func(s *Spec) { s.Compress = "JPEG" },
+		"predictor":     func(s *Spec) { s.Predictor = "NOPE" },
+		"fp on ints":    func(s *Spec) { s.Predictor = FloatingPoint },
+		"pred packbits": func(s *Spec) { s.Compress = PackBits; s.Predictor = Horizontal },
+		"pred none":     func(s *Spec) { s.Compress = None; s.Predictor = Horizontal },
+		"pred lzma":     func(s *Spec) { s.Compress = LZMA; s.Predictor = Horizontal },
+		"interleave":    func(s *Spec) { s.Interleave = "LINE" },
+		"mask band":     func(s *Spec) { s.Interleave = Band; s.Mask = true },
+		"mode":          func(s *Spec) { s.Overviews.Mode = "SOME" },
+		"version":       func(s *Spec) { s.GeoTIFFVersion = "2.0" },
+		"band info":     func(s *Spec) { s.BandInfo = make([]BandInfo, 2) },
+		"nodata":        func(s *Spec) { s.NoData = "nan" },
+		"mask source":   func(s *Spec) { s.Mask = true },
+		"unknown epsg":  func(s *Spec) { s.EPSG = 1 },
+		"concurrency":   func(s *Spec) { s.Concurrency = -1 },
+	} {
+		s := good
+		change(&s)
+		var err error
+		if name == "mask source" {
+			err = Write(context.Background(), &Buffer{}, s, plainSource{src})
+		} else {
+			err = Write(context.Background(), &Buffer{}, s, src)
+		}
+		if err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+// plainSource hides a ramp's ReadMask.
+type plainSource struct{ r *ramp }
+
+func (p plainSource) Levels() []Size { return p.r.Levels() }
+func (p plainSource) Read(ctx context.Context, level int, w geotiff.Window) (*zarr.NDArray, error) {
+	return p.r.Read(ctx, level, w)
+}
+
+// A source that gives the wrong shape, type or size is an error, not a bad file.
+func TestBadSourceArrays(t *testing.T) {
+	spec := Spec{Width: 32, Height: 32, Bands: 1, DataType: "uint8", BlockSize: 32}
+	for name, nd := range map[string]*zarr.NDArray{
+		"nil":   nil,
+		"type":  {Shape: []uint64{1, 32, 32}, DataType: zarr.MustDataType("uint16"), Data: make([]byte, 2048)},
+		"shape": {Shape: []uint64{1, 16, 32}, DataType: maskType, Data: make([]byte, 512)},
+		"data":  {Shape: []uint64{1, 32, 32}, DataType: maskType, Data: make([]byte, 10)},
+	} {
+		err := Write(context.Background(), &Buffer{}, spec, fixedSource{nd})
+		if err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	// A 2-D array is fine for one band.
+	nd := &zarr.NDArray{Shape: []uint64{32, 32}, DataType: maskType, Data: make([]byte, 1024)}
+	if err := Write(context.Background(), &Buffer{}, spec, fixedSource{nd}); err != nil {
+		t.Errorf("2-D: %v", err)
+	}
+}
+
+type fixedSource struct{ nd *zarr.NDArray }
+
+func (fixedSource) Levels() []Size { return nil }
+func (f fixedSource) Read(context.Context, int, geotiff.Window) (*zarr.NDArray, error) {
+	return f.nd, nil
+}
+
+func TestBigTIFFDecision(t *testing.T) {
+	cases := []struct {
+		name string
+		spec Spec
+		big  bool
+	}{
+		{"small", Spec{Width: 1000, Height: 1000, Bands: 1, DataType: "uint8"}, false},
+		{"just under", Spec{Width: 65000, Height: 65000, Bands: 1, DataType: "uint8"}, false},
+		{"over", Spec{Width: 70000, Height: 70000, Bands: 1, DataType: "uint8"}, true},
+		{"over by bands", Spec{Width: 40000, Height: 40000, Bands: 3, DataType: "uint8"}, true},
+		{"over by type", Spec{Width: 40000, Height: 40000, Bands: 1, DataType: "float32"}, true},
+		{"forced on", Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BigTIFF: Yes}, true},
+		{"forced off", Spec{Width: 70000, Height: 70000, Bands: 1, DataType: "uint8", BigTIFF: No}, false},
+	}
+	for _, c := range cases {
+		s := c.spec
+		if err := s.normalize(); err != nil {
+			t.Fatal(err)
+		}
+		p, err := newPlan(&s, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.big != c.big {
+			t.Errorf("%s: BigTIFF %v (worst case %d)", c.name, p.big, p.worstCase())
+		}
+	}
+}
+
+func TestBigTIFFFileReads(t *testing.T) {
+	src := newRamp(t, 300, 200, 2, "int16")
+	f, _ := open(t, write(t, Spec{Width: 300, Height: 200, Bands: 2, DataType: "int16", BlockSize: 64, BigTIFF: Yes, Overviews: Overviews{Resampling: Nearest}}, src))
+	if !f.BigTIFF() {
+		t.Fatal("not BigTIFF")
+	}
+	nd, err := f.Main().Read(context.Background(), geotiff.Window{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := src.Read(context.Background(), 0, geotiff.Window{Width: 300, Height: 200})
+	if !bytes.Equal(nd.Data, want.Data) {
+		t.Error("pixels differ")
+	}
+}
+
+// A classic file that outgrows 32-bit offsets must fail, not wrap around.
+func TestClassicOverflow(t *testing.T) {
+	w := &writer{plan: &plan{}, out: &Buffer{}, pos: math.MaxUint32 - 10}
+	img := &tiffImage{offsets: make([]uint64, 1), counts: make([]uint64, 1)}
+	if err := w.emit(img, 0, make([]byte, 100)); !errors.Is(err, ErrSpec) {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestPlanLayoutRules(t *testing.T) {
+	if got := overviewBlockSize(512); got != 512 {
+		t.Errorf("512: %d", got)
+	}
+	for _, b := range []int{16, 32, 48, 96, 100, 5000, 8192} {
+		if got := overviewBlockSize(b); got != 128 {
+			t.Errorf("%d: %d, want 128", b, got)
+		}
+	}
+	for _, c := range []struct {
+		big         bool
+		comp, count int
+		tile        int64
+		want        uint16
+	}{
+		{false, 1, 12, 65536, tiffTypeLong},
+		{false, 1, 12, 65535, tiffTypeShort},
+		{false, 5, 12, 6553, tiffTypeLong},
+		{false, 5, 12, 6552, tiffTypeShort},
+		{false, 32773, 12, 16, tiffTypeLong}, // PackBits has no assumption
+		{false, 1, 1, 16, tiffTypeLong},      // one tile is always wide
+		{true, 1, 1, 16, tiffTypeLong8},
+		{true, 1, 12, 65536, tiffTypeLong},
+		{true, 1, 12, 16, tiffTypeShort},
+		{true, 1, 12, 1 << 33, tiffTypeLong8},
+	} {
+		if got := byteCountsType(c.big, c.comp, c.count, c.tile); got != c.want {
+			t.Errorf("%+v: type %d", c, got)
+		}
+	}
+	for v, want := range map[float64][2]uint32{300: {300, 1}, 150.5: {301, 2}, 72: {72, 1}, 0.25: {1, 4}} {
+		if n, d := doubleToRational(v); n != want[0] || d != want[1] {
+			t.Errorf("%v: %d/%d", v, n, d)
+		}
+	}
+}
+
+func TestEscapeXML(t *testing.T) {
+	for in, want := range map[string]string{
+		`a<b>&"c'`:      "a&lt;b&gt;&amp;&quot;c'",
+		"tab\there\nnl": "tab\there\nnl",
+		"bell\x07":      "bell",
+		"\xef\xbb\xbfx": "&#xFEFF;x",
+		"Köln — 東京":     "Köln — 東京",
+	} {
+		if got := escapeXML(in, true); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+	if got := escapeXML(`"`, false); got != `"` {
+		t.Errorf("quotes: %q", got)
+	}
+}
+
+// Metadata written is metadata read, through GDAL's double escaping.
+func TestMetadataRoundTrip(t *testing.T) {
+	scale, offset := 0.1, -5.0
+	s := Spec{
+		Width: 16, Height: 16, Bands: 2, DataType: "int16", BlockSize: 16, NoData: -1,
+		Metadata:        map[string]string{"A": "x & y", "b": "<tag>", "C": `"quoted"`, "TIFFTAG_SOFTWARE": "sw"},
+		MetadataDomains: map[string]map[string]string{"DOM": {"K": "v"}},
+		BandInfo: []BandInfo{
+			{Description: "first", Unit: "m", Scale: &scale, Offset: &offset, Metadata: map[string]string{"BI": "1"}},
+			{Description: "second & more"},
+		},
+	}
+	f, _ := open(t, write(t, s, newRamp(t, 16, 16, 2, "int16")))
+	img := f.Main()
+	md := img.Metadata("")
+	if md["A"] != "x & y" || md["b"] != "<tag>" || md["C"] != `"quoted"` || md["TIFFTAG_SOFTWARE"] != "sw" {
+		t.Errorf("metadata %v", md)
+	}
+	if got := img.Metadata("DOM"); got["K"] != "v" {
+		t.Errorf("domain %v", got)
+	}
+	if v, ok := img.Scale(0); !ok || v != scale {
+		t.Errorf("scale %v %v", v, ok)
+	}
+	if v, ok := img.Offset(0); !ok || v != offset {
+		t.Errorf("offset %v %v", v, ok)
+	}
+	if img.Unit(0) != "m" || img.Description(0) != "first" || img.Description(1) != "second & more" {
+		t.Errorf("%q %q %q", img.Unit(0), img.Description(0), img.Description(1))
+	}
+	if got := img.BandMetadata(0, ""); got["BI"] != "1" || len(got) != 1 {
+		t.Errorf("band metadata %v", got)
+	}
+}
+
+func TestGeorefVariants(t *testing.T) {
+	gt := [6]float64{500000, 10, 0, 4000000, 0, -10}
+	s := Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16, EPSG: 32610, Transform: gt}
+	f, _ := open(t, write(t, s, newRamp(t, 16, 16, 1, "uint8")))
+	if got, ok := f.Main().Transform(); !ok || got != gt {
+		t.Errorf("transform %v", got)
+	}
+	if code, ok := f.Main().EPSG(); !ok || code != 32610 {
+		t.Errorf("EPSG %d", code)
+	}
+
+	// A rotation takes a matrix.
+	s.Transform = [6]float64{500000, 10, 3, 4000000, -2, -10}
+	f, _ = open(t, write(t, s, newRamp(t, 16, 16, 1, "uint8")))
+	if got, _ := f.Main().Transform(); got != s.Transform {
+		t.Errorf("rotated %v", got)
+	}
+	if _, ok := f.Main().Tag(geotiff.TagModelTransformation); !ok {
+		t.Error("no matrix")
+	}
+
+	// Pixel-is-point moves the tiepoint, and reading moves it back.
+	s.Transform = gt
+	s.PixelIsPoint = true
+	f, _ = open(t, write(t, s, newRamp(t, 16, 16, 1, "uint8")))
+	if !f.Main().PixelIsPoint() {
+		t.Error("not PixelIsPoint")
+	}
+	if got, _ := f.Main().Transform(); got != gt {
+		t.Errorf("point %v", got)
+	}
+
+	// GeoTIFF 1.1 and hand-made keys.
+	s.PixelIsPoint = false
+	s.GeoTIFFVersion = "1.1"
+	f, _ = open(t, write(t, s, newRamp(t, 16, 16, 1, "uint8")))
+	if d := f.Main().GeoKeys(); d == nil || d.Minor != 1 {
+		t.Errorf("keys %+v", d)
+	}
+	s.GeoTIFFVersion, s.EPSG = "", 0
+	s.GeoKeys = &geokeys.Directory{Version: 1, Revision: 1, Keys: []geokeys.Key{
+		{ID: geokeys.GTModelType, Short: []uint16{geokeys.ModelProjected}},
+		{ID: geokeys.GTCitation, ASCII: "my CRS", IsASCII: true},
+		{ID: geokeys.ProjectedCRS, Short: []uint16{geokeys.UserDefined}},
+	}}
+	f, _ = open(t, write(t, s, newRamp(t, 16, 16, 1, "uint8")))
+	if v, _ := f.Main().GeoKeys().ASCII(geokeys.GTCitation); v != "my CRS" {
+		t.Errorf("citation %q", v)
+	}
+	if _, ok := f.Main().EPSG(); ok {
+		t.Error("user-defined CRS with a code")
+	}
+}
+
+func TestMaskRoundTrip(t *testing.T) {
+	src := newRamp(t, 300, 200, 1, "uint8")
+	src.levels = []Size{{150, 100}}
+	data := write(t, Spec{Width: 300, Height: 200, Bands: 1, DataType: "uint8", BlockSize: 64, Mask: true}, src)
+	f, st := open(t, data)
+	img := f.Main()
+	if img.Mask() == nil || len(img.Overviews()) != 1 || img.Overviews()[0].Mask() == nil {
+		t.Fatalf("mask %v, %d overviews", img.Mask(), len(img.Overviews()))
+	}
+	if f.Structural()["MASK_INTERLEAVED_WITH_IMAGERY"] != "YES" {
+		t.Errorf("ghost %v", f.Structural())
+	}
+	nd, err := img.Mask().Read(context.Background(), geotiff.Window{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := src.ReadMask(context.Background(), 0, geotiff.Window{Width: 300, Height: 200})
+	if !bytes.Equal(nd.Data, want.Data) {
+		t.Error("mask differs")
+	}
+	r, err := Validate(context.Background(), st, "f.tif", &ValidateOptions{Full: true})
+	if err != nil || !r.Valid() {
+		t.Errorf("validate: %v %+v", err, r)
+	}
+}
+
+// Temporary objects go away, whether the write succeeds or fails.
+func TestTempStoreCleanup(t *testing.T) {
+	ctx := context.Background()
+	temp := zarr.NewMemoryStore()
+	s := Spec{Width: 1000, Height: 700, Bands: 1, DataType: "uint16", BlockSize: 64, Compress: None,
+		Overviews: Overviews{Resampling: Average, Temp: temp, TempPrefix: "tmp/x", TempSegment: 4096}}
+	var out Buffer
+	if err := Write(ctx, &out, s, newRamp(t, 1000, 700, 1, "uint16")); err != nil {
+		t.Fatal(err)
+	}
+	keys, _ := temp.List(ctx, "")
+	if len(keys) != 0 {
+		t.Errorf("%d temporary objects left", len(keys))
+	}
+
+	bad := failingSource{newRamp(t, 1000, 700, 1, "uint16"), 3}
+	if err := Write(ctx, &Buffer{}, s, &bad); err == nil {
+		t.Fatal("no error from a failing source")
+	}
+	keys, _ = temp.List(ctx, "")
+	if len(keys) != 0 {
+		t.Errorf("%d temporary objects left after a failure", len(keys))
+	}
+}
+
+type failingSource struct {
+	*ramp
+	left int
+}
+
+func (f *failingSource) Read(ctx context.Context, level int, w geotiff.Window) (*zarr.NDArray, error) {
+	if f.left == 0 {
+		return nil, errors.New("the source failed")
+	}
+	f.left--
+	return f.ramp.Read(ctx, level, w)
+}
+
+// Writing reads one row of tiles at a time, or fewer with ReadTiles.
+func TestBoundedReads(t *testing.T) {
+	src := newRamp(t, 4096, 1024, 1, "uint8")
+	s := Spec{Width: 4096, Height: 1024, Bands: 1, DataType: "uint8", BlockSize: 256, Overviews: Overviews{Mode: OverviewsNone}}
+	write(t, s, src)
+	if got, want := src.maxRead.Load(), int64(4096*256); got != want {
+		t.Errorf("largest read %d, want a row of tiles, %d", got, want)
+	}
+	src = newRamp(t, 4096, 1024, 1, "uint8")
+	s.ReadTiles = 2
+	data := write(t, s, src)
+	if got, want := src.maxRead.Load(), int64(512*256); got != want {
+		t.Errorf("largest read %d, want %d", got, want)
+	}
+	f, _ := open(t, data)
+	nd, err := f.Main().Read(context.Background(), geotiff.Window{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := src.Read(context.Background(), 0, geotiff.Window{Width: 4096, Height: 1024})
+	if !bytes.Equal(nd.Data, want.Data) {
+		t.Error("pixels differ with ReadTiles")
+	}
+}
+
+// Supplied overviews are read, smallest first, and never built.
+func TestSuppliedOverviews(t *testing.T) {
+	src := newRamp(t, 1000, 700, 1, "uint8")
+	src.levels = []Size{{500, 350}, {250, 175}}
+	f, st := open(t, write(t, Spec{Width: 1000, Height: 700, Bands: 1, DataType: "uint8", BlockSize: 256}, src))
+	ovs := f.Main().Overviews()
+	if len(ovs) != 2 || ovs[0].Width() != 500 || ovs[1].Width() != 250 {
+		t.Fatalf("overviews %d", len(ovs))
+	}
+	nd, err := ovs[1].Read(context.Background(), geotiff.Window{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := src.Read(context.Background(), 2, geotiff.Window{Width: 250, Height: 175})
+	if !bytes.Equal(nd.Data, want.Data) {
+		t.Error("overview pixels differ")
+	}
+	r, err := Validate(context.Background(), st, "f.tif", &ValidateOptions{Full: true})
+	if err != nil || !r.Valid() || len(r.Warnings) != 0 {
+		t.Errorf("validate: %v %+v", err, r)
+	}
+
+	// Levels out of order are refused.
+	src.levels = []Size{{250, 175}, {500, 350}}
+	if err := Write(context.Background(), &Buffer{}, Spec{Width: 1000, Height: 700, Bands: 1, DataType: "uint8"}, src); !errors.Is(err, ErrSpec) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// Reads of every type and codec come back as they went in, in both interleaves.
+func TestRoundTripAllTypes(t *testing.T) {
+	ctx := context.Background()
+	for _, dt := range []string{"int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64"} {
+		for _, comp := range []Compression{None, LZW, Deflate, PackBits, ZSTD, LZMA} {
+			for _, il := range []Interleave{Pixel, Band} {
+				preds := []Predictor{NoPredictor}
+				if comp == LZW || comp == Deflate || comp == ZSTD {
+					preds = append(preds, AutoPredictor)
+				}
+				for _, pred := range preds {
+					src := newRamp(t, 70, 50, 3, dt)
+					s := Spec{Width: 70, Height: 50, Bands: 3, DataType: dt, BlockSize: 32, Compress: comp, Predictor: pred, Interleave: il, Overviews: Overviews{Resampling: Nearest}}
+					f, st := open(t, write(t, s, src))
+					nd, err := f.Main().Read(ctx, geotiff.Window{}, nil)
+					if err != nil {
+						t.Fatalf("%s %s %s %s: %v", dt, comp, il, pred, err)
+					}
+					want, _ := src.Read(ctx, 0, geotiff.Window{Width: 70, Height: 50})
+					if !bytes.Equal(nd.Data, want.Data) {
+						t.Errorf("%s %s %s %s: pixels differ", dt, comp, il, pred)
+					}
+					r, err := Validate(ctx, st, "f.tif", &ValidateOptions{Full: true})
+					if err != nil || !r.Valid() {
+						t.Errorf("%s %s %s %s: validate: %v %+v", dt, comp, il, pred, err, r)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestNoDataForms(t *testing.T) {
+	for _, c := range []struct {
+		in   any
+		want string
+	}{
+		{nil, ""},
+		{math.NaN(), "nan"},
+		{math.Inf(1), "inf"},
+		{math.Inf(-1), "-inf"},
+		{-9999.0, "-9999"},
+		{-9999.5, "-9999.5"},
+		{0.1, "0.10000000000000001"},
+		{1e300, "1.0000000000000001e+300"},
+		{float32(1.5), "1.5"},
+		{7, "7"},
+		{int64(-9007199254740993), "-9007199254740993"},
+		{uint64(math.MaxUint64), "18446744073709551615"},
+	} {
+		got, err := noDataText(c.in)
+		if err != nil || got != c.want {
+			t.Errorf("%v: %q %v, want %q", c.in, got, err, c.want)
+		}
+	}
+	if _, err := noDataText("x"); err == nil {
+		t.Error("no error for a string")
+	}
+}
+
+func TestFileOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.tif")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newRamp(t, 100, 100, 1, "uint8")
+	spec := Spec{Width: 100, Height: 100, Bands: 1, DataType: "uint8", BlockSize: 32, Overviews: Overviews{Resampling: Nearest}}
+	if err := Write(context.Background(), NewFileOutput(f), spec, src); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := write(t, spec, src); !bytes.Equal(got, want) {
+		t.Error("the file differs from the buffer")
+	}
+	o := NewFileOutput(f)
+	if err := o.PatchStart(0, []byte{1}); err == nil {
+		t.Error("no error patching past the end")
+	}
+}
+
+// An Output that fails stops the write.
+func TestFailingOutput(t *testing.T) {
+	src := newRamp(t, 64, 64, 1, "uint8")
+	spec := Spec{Width: 64, Height: 64, Bands: 1, DataType: "uint8", BlockSize: 16, Overviews: Overviews{Mode: OverviewsNone}}
+	for _, limit := range []int{0, 100, 1000} {
+		if err := Write(context.Background(), &limitOutput{left: limit}, spec, src); err == nil {
+			t.Errorf("limit %d: no error", limit)
+		}
+	}
+	if err := Write(context.Background(), &patchFails{}, spec, src); err == nil {
+		t.Error("no error from a failing patch")
+	}
+}
+
+type limitOutput struct {
+	Buffer
+	left int
+}
+
+func (o *limitOutput) Write(b []byte) (int, error) {
+	if len(b) > o.left {
+		return 0, errors.New("full")
+	}
+	o.left -= len(b)
+	return len(b), nil
+}
+
+type patchFails struct{ Buffer }
+
+func (*patchFails) PatchStart(int, []byte) error { return errors.New("no patching") }
+
+// Validate reports each problem with the script's own words; the corpus tests check
+// that against GDAL, and this checks a few by construction.
+func TestValidateFindings(t *testing.T) {
+	ctx := context.Background()
+	data := write(t, Spec{Width: 1000, Height: 700, Bands: 1, DataType: "uint8", BlockSize: 256, Overviews: Overviews{Mode: OverviewsNone}}, newRamp(t, 1000, 700, 1, "uint8"))
+	_, st := open(t, data)
+	r, err := Validate(ctx, st, "f.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Valid() || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], "recommended to include internal overviews") {
+		t.Errorf("no overviews: %+v", r)
+	}
+
+	// A broken leader.
+	f, _ := open(t, data)
+	off, _, err := f.Main().BlockInfo(ctx, 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := bytes.Clone(data)
+	bad[off-1] ^= 0xff
+	st2 := zarr.NewMemoryStore()
+	st2.Set(ctx, "f.tif", bad)
+	r, err = Validate(ctx, st2, "f.tif", &ValidateOptions{Full: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Valid() || !strings.Contains(r.Errors[0], "size in leader bytes") {
+		t.Errorf("bad leader: %+v", r)
+	}
+	// The quick check doesn't read tiles.
+	r, err = Validate(ctx, st2, "f.tif", nil)
+	if err != nil || !r.Valid() {
+		t.Errorf("quick check: %v %+v", err, r)
+	}
+	if r.HeadersSize() != off {
+		t.Errorf("headers size %d, first tile at %d", r.HeadersSize(), off)
+	}
+
+	// A sidecar is found.
+	st2.Set(ctx, "f.tif.ovr", []byte("x"))
+	r, err = Validate(ctx, st2, "f.tif", nil)
+	if err != nil || r.Valid() || !strings.Contains(r.Errors[0], "external .ovr") {
+		t.Errorf("sidecar: %v %+v", err, r)
+	}
+
+	if _, err := Validate(ctx, zarr.NewMemoryStore(), "none", nil); !errors.Is(err, ErrNotGeoTIFF) {
+		t.Errorf("missing file: %v", err)
+	}
+}
+
+func TestSpecFromImageRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	scale := 0.5
+	in := Spec{
+		Width: 200, Height: 100, Bands: 2, DataType: "float32", BlockSize: 64,
+		EPSG: 4326, Transform: [6]float64{-10, 0.5, 0, 20, 0, -0.5}, NoData: math.NaN(),
+		Metadata:  map[string]string{"KEY": "value"},
+		BandInfo:  []BandInfo{{Description: "a", Scale: &scale}, {Unit: "m"}},
+		Overviews: Overviews{Resampling: Average},
+	}
+	src := newRamp(t, 200, 100, 2, "float32")
+	f, _ := open(t, write(t, in, src))
+	out, err := SpecFromImage(f.Main())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Width != 200 || out.Height != 100 || out.Bands != 2 || out.DataType != "float32" {
+		t.Errorf("spec %+v", out)
+	}
+	if out.Transform != in.Transform || out.GeoKeys == nil {
+		t.Errorf("georef %v %+v", out.Transform, out.GeoKeys)
+	}
+	if nd, ok := out.NoData.(float64); !ok || nd == nd {
+		t.Errorf("nodata %v", out.NoData)
+	}
+	if out.Metadata["KEY"] != "value" {
+		t.Errorf("metadata %v", out.Metadata)
+	}
+	if out.BandInfo[0].Description != "a" || *out.BandInfo[0].Scale != 0.5 || out.BandInfo[1].Unit != "m" {
+		t.Errorf("band info %+v", out.BandInfo)
+	}
+	// And the image is a Source: writing it again gives the same pixels.
+	out.BlockSize = 64
+	out.Overviews.Resampling = Average
+	again := write(t, out, NewImageSource(f.Main()))
+	g, _ := open(t, again)
+	a, _ := f.Main().Read(ctx, geotiff.Window{}, nil)
+	b, _ := g.Main().Read(ctx, geotiff.Window{}, nil)
+	if !bytes.Equal(a.Data, b.Data) {
+		t.Error("pixels differ")
+	}
+}
+
+func TestCompressionOf(t *testing.T) {
+	for tag, want := range map[int]Compression{1: None, 5: LZW, 8: Deflate, 32946: Deflate, 32773: PackBits, 50000: ZSTD, 34925: LZMA} {
+		if got, ok := CompressionOf(tag); !ok || got != want {
+			t.Errorf("%d: %q %v", tag, got, ok)
+		}
+	}
+	if _, ok := CompressionOf(7); ok {
+		t.Error("JPEG can be written?")
+	}
+}

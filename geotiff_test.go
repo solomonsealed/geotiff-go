@@ -1,0 +1,500 @@
+package geotiff_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	geotiff "github.com/solomonsealed/geotiff-go"
+	"github.com/solomonsealed/geotiff-go/cog"
+	zarr "github.com/solomonsealed/zarr-go"
+	"github.com/solomonsealed/zarr-go/httpstore"
+)
+
+// countingStore records every ranged request.
+type countingStore struct {
+	zarr.Store
+	mu       sync.Mutex
+	requests []zarr.ByteRange
+}
+
+func (s *countingStore) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	s.mu.Lock()
+	s.requests = append(s.requests, r)
+	s.mu.Unlock()
+	return s.Store.Get(ctx, key, r)
+}
+
+func (s *countingStore) reset() {
+	s.mu.Lock()
+	s.requests = nil
+	s.mu.Unlock()
+}
+
+func (s *countingStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.requests)
+}
+
+// memSource is a cog.Source over arrays in memory.
+type memSource struct {
+	bands, width, height int
+	dt                   zarr.DataType
+	data                 []byte
+}
+
+func newMemSource(t testing.TB, width, height, bands int, dtName string) *memSource {
+	t.Helper()
+	dt, err := zarr.ParseDataType(dtName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &memSource{bands: bands, width: width, height: height, dt: dt, data: make([]byte, width*height*bands*dt.Size)}
+	for i := range m.data {
+		// Different in each byte position and compressible.
+		m.data[i] = byte(i/dt.Size/7 + i%dt.Size*31)
+	}
+	return m
+}
+
+func (m *memSource) Levels() []cog.Size { return nil }
+
+func (m *memSource) Read(_ context.Context, level int, w geotiff.Window) (*zarr.NDArray, error) {
+	if level != 0 {
+		return nil, fmt.Errorf("no level %d", level)
+	}
+	size := m.dt.Size
+	out := make([]byte, 0, w.Width*w.Height*m.bands*size)
+	for b := range m.bands {
+		for y := w.Row; y < w.Row+w.Height; y++ {
+			off := (b*m.height*m.width + y*m.width + w.Col) * size
+			out = append(out, m.data[off:off+w.Width*size]...)
+		}
+	}
+	return &zarr.NDArray{Shape: []uint64{uint64(m.bands), uint64(w.Height), uint64(w.Width)}, DataType: m.dt, Data: out}, nil
+}
+
+// writeCOG writes a COG and returns its bytes.
+func writeCOG(t testing.TB, spec cog.Spec, src cog.Source) []byte {
+	t.Helper()
+	var out cog.Buffer
+	if err := cog.Write(context.Background(), &out, spec, src); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func testCOG(t testing.TB) ([]byte, *memSource) {
+	t.Helper()
+	src := newMemSource(t, 1000, 700, 1, "uint16")
+	data := writeCOG(t, cog.Spec{
+		Width: 1000, Height: 700, Bands: 1, DataType: "uint16", BlockSize: 256,
+		Overviews: cog.Overviews{Resampling: cog.Nearest},
+		EPSG:      32610, Transform: [6]float64{500000, 10, 0, 4000000, 0, -10},
+		NoData: 7, Metadata: map[string]string{"SOURCE": "test"},
+	}, src)
+	return data, src
+}
+
+func memStore(t testing.TB, key string, data []byte) *zarr.MemoryStore {
+	t.Helper()
+	st := zarr.NewMemoryStore()
+	if err := st.Set(context.Background(), key, data); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// The plan's central promise: one ranged request gets the header and every IFD, and
+// a window read fetches only the tiles it touches, in one merged request.
+func TestRangeRequests(t *testing.T) {
+	ctx := context.Background()
+	data, src := testCOG(t)
+	st := &countingStore{Store: memStore(t, "a.tif", data)}
+	f, err := geotiff.Open(ctx, st, "a.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.count() != 1 {
+		t.Errorf("Open made %d requests: %v", st.count(), st.requests)
+	}
+	img := f.Main()
+	if got := len(img.Overviews()); got != 2 {
+		t.Fatalf("%d overviews", got)
+	}
+
+	st.reset()
+	// Two tiles of the second row: the first read also needs the block arrays,
+	// which the prefix already holds in a small file like this one.
+	win := geotiff.Window{Col: 200, Row: 300, Width: 100, Height: 50}
+	nd, err := img.Read(ctx, win, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.count() > 1 {
+		t.Errorf("a read of two adjacent tiles made %d requests: %v", st.count(), st.requests)
+	}
+	want, _ := src.Read(ctx, 0, win)
+	if !bytes.Equal(nd.Data, want.Data) {
+		t.Error("wrong pixels")
+	}
+
+	// Far apart tiles with a small gap allowance are separate requests.
+	st.reset()
+	if _, err := img.Read(ctx, geotiff.Window{}, &geotiff.ReadOptions{MaxGap: 1, MaxSpan: 1}); err != nil {
+		t.Fatal(err)
+	}
+	across, down := img.Blocks()
+	if st.count() != across*down {
+		t.Errorf("%d requests for %d tiles with merging off", st.count(), across*down)
+	}
+	st.reset()
+	if _, err := img.Read(ctx, geotiff.Window{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if st.count() != 1 {
+		t.Errorf("%d requests for a whole image of contiguous tiles", st.count())
+	}
+}
+
+// A file smaller than the prefix must open on stores that refuse a range past the
+// end, as LocalStore and MemoryStore do.
+func TestSmallFile(t *testing.T) {
+	ctx := context.Background()
+	src := newMemSource(t, 16, 16, 1, "uint8")
+	data := writeCOG(t, cog.Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16, Compress: cog.None}, src)
+	f, err := geotiff.Open(ctx, memStore(t, "a.tif", data), "a.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nd, err := f.Main().Read(ctx, geotiff.Window{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(nd.Data, src.data) {
+		t.Error("wrong pixels")
+	}
+}
+
+func TestHTTPStore(t *testing.T) {
+	ctx := context.Background()
+	data, src := testCOG(t)
+	var mu sync.Mutex
+	var ranges []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		mu.Unlock()
+		if !strings.HasSuffix(r.URL.Path, "/a.tif") {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, "a.tif", time.Time{}, bytes.NewReader(data))
+	}))
+	defer srv.Close()
+	st, err := httpstore.New(srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := geotiff.Open(ctx, st, "a.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ranges) != 1 || ranges[0] != "bytes=0-16383" {
+		t.Errorf("Open sent %v", ranges)
+	}
+	win := geotiff.Window{Col: 300, Row: 100, Width: 50, Height: 60}
+	nd, err := f.Main().Read(ctx, win, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := src.Read(ctx, 0, win)
+	if !bytes.Equal(nd.Data, want.Data) {
+		t.Error("wrong pixels")
+	}
+	if code, ok := f.Main().EPSG(); !ok || code != 32610 {
+		t.Errorf("EPSG %d %v", code, ok)
+	}
+
+	if _, err := geotiff.Open(ctx, st, "missing", nil); err == nil {
+		t.Error("no error for a missing object")
+	}
+}
+
+func TestOpenErrors(t *testing.T) {
+	ctx := context.Background()
+	st := zarr.NewMemoryStore()
+	if _, err := geotiff.Open(ctx, st, "missing.tif", nil); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing file: %v", err)
+	}
+	for name, data := range map[string][]byte{
+		"empty":  {},
+		"short":  []byte("II"),
+		"text":   []byte("this is not a TIFF file at all"),
+		"magic":  []byte("II\x2a\x01\x08\x00\x00\x00"),
+		"noifd":  []byte("II\x2a\x00\x00\x00\x00\x00"),
+		"past":   []byte("II\x2a\x00\xff\xff\xff\x00"),
+		"tags0":  []byte("II\x2a\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+		"big":    []byte("II\x2b\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+		"bigoff": []byte("II\x2b\x00\x04\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00"),
+	} {
+		st.Set(ctx, name, data)
+		if _, err := geotiff.Open(ctx, st, name, nil); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+// classicIFD builds a classic TIFF, little-endian, with one IFD at offset 8.
+func classicIFD(entries [][3]uint32, types map[int]uint16, tail []byte) []byte {
+	le := binary.LittleEndian
+	out := []byte("II\x2a\x00\x08\x00\x00\x00")
+	out = le.AppendUint16(out, uint16(len(entries)))
+	for i, e := range entries {
+		typ := uint16(4)
+		if t, ok := types[i]; ok {
+			typ = t
+		}
+		out = le.AppendUint16(out, uint16(e[0]))
+		out = le.AppendUint16(out, typ)
+		out = le.AppendUint32(out, e[1])
+		out = le.AppendUint32(out, e[2])
+	}
+	out = le.AppendUint32(out, 0)
+	return append(out, tail...)
+}
+
+// A malicious file must get an error from a limit, not an allocation.
+func TestLimits(t *testing.T) {
+	ctx := context.Background()
+	huge := classicIFD([][3]uint32{
+		{256, 1, 1 << 30}, {257, 1, 1 << 30}, {258, 1, 8},
+		{322, 1, 16}, {323, 1, 16}, {324, 1 << 30, 200}, {325, 1 << 30, 200},
+	}, nil, nil)
+	if _, err := geotiff.Open(ctx, memStore(t, "a", huge), "a", nil); !errors.Is(err, geotiff.ErrLimit) {
+		t.Errorf("4 quadrillion tiles: %v", err)
+	}
+
+	// A tag claiming more bytes than the limit.
+	big := classicIFD([][3]uint32{
+		{256, 1, 16}, {257, 1, 16}, {258, 1, 8}, {273, 1, 8}, {279, 1, 8},
+		{42112, 1 << 31, 100},
+	}, map[int]uint16{5: 2}, nil)
+	if _, err := geotiff.Open(ctx, memStore(t, "a", big), "a", nil); !errors.Is(err, geotiff.ErrLimit) {
+		t.Errorf("a 2 GiB tag: %v", err)
+	}
+
+	// A small file allowed by Open whose read is too big.
+	data, _ := testCOG(t)
+	f, err := geotiff.Open(ctx, memStore(t, "a", data), "a", &geotiff.Options{Limits: geotiff.Limits{MaxDecodedBytes: 1000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Main().Read(ctx, geotiff.Window{}, nil); !errors.Is(err, geotiff.ErrLimit) {
+		t.Errorf("a read past the limit: %v", err)
+	}
+	if _, err := f.Main().Read(ctx, geotiff.Window{Width: 10, Height: 10}, nil); err != nil {
+		t.Errorf("a read within the limit: %v", err)
+	}
+
+	f, err = geotiff.Open(ctx, memStore(t, "a", data), "a", &geotiff.Options{Limits: geotiff.Limits{MaxIFDs: 1}})
+	if !errors.Is(err, geotiff.ErrLimit) {
+		t.Errorf("more IFDs than the limit: %v", err)
+	}
+	_ = f
+}
+
+// Reads of bad windows and bands are errors.
+func TestBadReads(t *testing.T) {
+	ctx := context.Background()
+	data, _ := testCOG(t)
+	f, err := geotiff.Open(ctx, memStore(t, "a", data), "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := f.Main()
+	for _, w := range []geotiff.Window{
+		{Col: -1, Width: 1, Height: 1},
+		{Row: -1, Width: 1, Height: 1},
+		{Width: 1001, Height: 1},
+		{Width: 1, Height: 701},
+		{Col: 999, Width: 2, Height: 1},
+		{Col: math.MaxInt, Width: math.MaxInt, Height: 1},
+		{Width: -1, Height: 1},
+		{Width: 1},
+	} {
+		if _, err := img.Read(ctx, w, nil); err == nil {
+			t.Errorf("no error for window %+v", w)
+		}
+	}
+	if _, err := img.Read(ctx, geotiff.Window{}, &geotiff.ReadOptions{Bands: []int{1}}); err == nil {
+		t.Error("no error for a band past the last")
+	}
+	if _, err := img.Read(ctx, geotiff.Window{}, &geotiff.ReadOptions{Bands: []int{}}); err == nil {
+		t.Error("no error for no bands")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := img.Read(cancelled, geotiff.Window{}, nil); err == nil {
+		t.Error("no error for a cancelled context")
+	}
+}
+
+func TestAccessors(t *testing.T) {
+	ctx := context.Background()
+	data, _ := testCOG(t)
+	f, err := geotiff.Open(ctx, memStore(t, "a", data), "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := f.Main()
+	if img.Width() != 1000 || img.Height() != 700 || img.Bands() != 1 || img.DataType() != "uint16" {
+		t.Errorf("%d x %d x %d %s", img.Width(), img.Height(), img.Bands(), img.DataType())
+	}
+	if w, h := img.TileSize(); w != 256 || h != 256 || !img.Tiled() {
+		t.Errorf("tile size %d x %d", w, h)
+	}
+	gt, ok := img.Transform()
+	if !ok || gt != [6]float64{500000, 10, 0, 4000000, 0, -10} {
+		t.Errorf("transform %v %v", gt, ok)
+	}
+	ov := img.Overviews()[0]
+	gt, _ = ov.Transform()
+	if gt[1] != 20 || gt[5] != -20 {
+		t.Errorf("overview transform %v", gt)
+	}
+	if ov.Base() != img {
+		t.Error("an overview's base is not its image")
+	}
+	if code, ok := ov.EPSG(); !ok || code != 32610 {
+		t.Errorf("an overview's EPSG: %d %v", code, ok)
+	}
+	if v, ok := img.NoData(); !ok || v != 7 {
+		t.Errorf("nodata %v %v", v, ok)
+	}
+	if m := img.Metadata(""); m["SOURCE"] != "test" || m["AREA_OR_POINT"] != "Area" {
+		t.Errorf("metadata %v", m)
+	}
+	if s := f.Structural(); s["LAYOUT"] != "IFDS_BEFORE_DATA" || s["BLOCK_LEADER"] != "SIZE_AS_UINT4" {
+		t.Errorf("structural %v", s)
+	}
+	if f.BigTIFF() || f.ByteOrder() != binary.LittleEndian || f.Key() != "a" {
+		t.Errorf("%v %v %q", f.BigTIFF(), f.ByteOrder(), f.Key())
+	}
+	if len(f.Images()) != 1 || len(f.AllImages()) != 3 {
+		t.Errorf("%d images, %d IFDs", len(f.Images()), len(f.AllImages()))
+	}
+	if !strings.Contains(fmt.Sprint(img.Tags()[0].Uints()), "1000") {
+		t.Errorf("first tag %v", img.Tags()[0].Uints())
+	}
+}
+
+// Concurrent reads must be safe; run with -race.
+func TestConcurrentReads(t *testing.T) {
+	ctx := context.Background()
+	data, src := testCOG(t)
+	f, err := geotiff.Open(ctx, memStore(t, "a", data), "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			win := geotiff.Window{Col: i * 50, Row: i * 30, Width: 400, Height: 300}
+			nd, err := f.Main().Read(ctx, win, &geotiff.ReadOptions{Concurrency: 4})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			want, _ := src.Read(ctx, 0, win)
+			if !bytes.Equal(nd.Data, want.Data) {
+				t.Error("wrong pixels")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func sha256Hex(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// allocated returns how many bytes f allocates.
+func allocated(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// Small files that claim a lot must not make a reader allocate a lot.
+func TestClaimsDontAllocate(t *testing.T) {
+	ctx := context.Background()
+	const limit = 2 << 20
+	for name, data := range map[string][]byte{
+		// A million tiles, whose arrays are short or missing.
+		"tile arrays short": classicIFD([][3]uint32{
+			{256, 1, 16000}, {257, 1, 16000}, {258, 1, 8},
+			{322, 1, 16}, {323, 1, 16}, {324, 1, 0}, {325, 1, 0},
+		}, nil, nil),
+		// Arrays that claim a million entries past the end of the file.
+		"tile arrays past the end": classicIFD([][3]uint32{
+			{256, 1, 16000}, {257, 1, 16000}, {258, 1, 8},
+			{322, 1, 16}, {323, 1, 16}, {324, 1 << 20, 1 << 30}, {325, 1 << 20, 1 << 30},
+		}, nil, nil),
+		// One tile that says it stores a terabyte.
+		"a huge byte count": classicIFD([][3]uint32{
+			{256, 1, 16}, {257, 1, 16}, {258, 1, 8},
+			{322, 1, 16}, {323, 1, 16}, {324, 1, 8}, {325, 1, 0xffffffff},
+		}, nil, nil),
+		// A tag that claims more than the file holds.
+		"a tag past the end": classicIFD([][3]uint32{
+			{256, 1, 16}, {257, 1, 16}, {258, 1, 8},
+			{322, 1, 16}, {323, 1, 16}, {324, 1, 8}, {325, 1, 8},
+			{42112, 1 << 24, 1 << 30},
+		}, map[int]uint16{7: 2}, nil),
+		// Samples per pixel far past what a SHORT can hold.
+		"too many samples": classicIFD([][3]uint32{
+			{256, 1, 16}, {257, 1, 16}, {258, 1, 8}, {277, 1, 1 << 31},
+			{322, 1, 16}, {323, 1, 16}, {324, 1, 8}, {325, 1, 8},
+		}, nil, nil),
+	} {
+		st := memStore(t, "a", data)
+		opts := &geotiff.Options{Limits: geotiff.Limits{MaxDecodedBytes: 1 << 20}}
+		var f *geotiff.File
+		var err error
+		if got := allocated(func() { f, err = geotiff.Open(ctx, st, "a", opts) }); got > limit {
+			t.Errorf("%s: Open allocated %d bytes", name, got)
+		}
+		if err != nil {
+			continue
+		}
+		got := allocated(func() {
+			for _, img := range f.AllImages() {
+				img.Read(ctx, geotiff.Window{Width: 16, Height: 16}, nil)
+			}
+		})
+		if got > limit {
+			t.Errorf("%s: a small read allocated %d bytes", name, got)
+		}
+	}
+}

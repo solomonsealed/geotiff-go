@@ -1,0 +1,6 @@
+# The Python environment the consistency tests compare against.
+#   python3.13 -m venv .venv && .venv/bin/pip install -r consistency/requirements.txt
+# rasterio's wheel bundles GDAL 3.12.2.
+rasterio==1.5.2
+rio-cogeo==7.0.4
+numpy==2.5.4
