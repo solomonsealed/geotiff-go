@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -275,6 +276,9 @@ func (s *Spec) normalize() error {
 	case "", "1.0", "1.1":
 	default:
 		return specError("GeoTIFF version %q", s.GeoTIFFVersion)
+	}
+	if s.Photometric == geotiff.PhotometricPalette {
+		return specError("a palette: no ColorMap is written")
 	}
 	if len(s.BandInfo) != 0 && len(s.BandInfo) != s.Bands {
 		return specError("%d BandInfo entries for %d bands", len(s.BandInfo), s.Bands)
@@ -708,15 +712,21 @@ func (p *plan) geoKeys() (*geokeys.Directory, error) {
 		if dir, err = geokeys.ForEPSG(s.EPSG, version); err != nil {
 			return nil, fmt.Errorf("cog: %w; set Spec.GeoKeys for a CRS outside the table", err)
 		}
+	case s.PixelIsPoint:
+		// Without a CRS, GDAL writes a directory for this one key.
+		dir = &geokeys.Directory{Version: 1, Revision: 1}
 	default:
 		return nil, nil
 	}
+	// The tiepoint is where PixelIsPoint put it, so the raster type has to agree.
+	raster := geokeys.Key{ID: geokeys.GTRasterType, Short: []uint16{geokeys.RasterPixelIsArea}}
 	if s.PixelIsPoint {
-		for i, k := range dir.Keys {
-			if k.ID == geokeys.GTRasterType {
-				dir.Keys[i].Short = []uint16{geokeys.RasterPixelIsPoint}
-			}
-		}
+		raster.Short[0] = geokeys.RasterPixelIsPoint
+	}
+	if i := slices.IndexFunc(dir.Keys, func(k geokeys.Key) bool { return k.ID == raster.ID }); i >= 0 {
+		dir.Keys[i] = raster
+	} else if s.PixelIsPoint {
+		dir.Keys = append(dir.Keys, raster)
 	}
 	return dir, nil
 }

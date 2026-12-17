@@ -41,6 +41,7 @@ type manifestEntry struct {
 	Built      bool      `json:"built"`
 	NoData     *string   `json:"nodata"`
 	EPSG       int       `json:"epsg"`
+	NoCRS      bool      `json:"no_crs"`
 	Transform  []float64 `json:"transform"`
 	Mask       bool      `json:"mask"`
 	Note       string    `json:"note"`

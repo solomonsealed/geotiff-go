@@ -2,13 +2,17 @@ package cog
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -164,6 +168,7 @@ func TestBadSpecs(t *testing.T) {
 		"mask source":   func(s *Spec) { s.Mask = true },
 		"unknown epsg":  func(s *Spec) { s.EPSG = 1 },
 		"concurrency":   func(s *Spec) { s.Concurrency = -1 },
+		"palette":       func(s *Spec) { s.Photometric = geotiff.PhotometricPalette },
 	} {
 		s := good
 		change(&s)
@@ -412,6 +417,55 @@ func TestGeorefVariants(t *testing.T) {
 	}
 }
 
+// A file reads back with the transform and the raster type its Spec gave, whatever
+// its keys say and whether or not it has a CRS.
+func TestPointRastersKeepTheirTransform(t *testing.T) {
+	pointKeys := func() *geokeys.Directory {
+		return &geokeys.Directory{Version: 1, Revision: 1, Keys: []geokeys.Key{
+			{ID: geokeys.GTRasterType, Short: []uint16{geokeys.RasterPixelIsPoint}},
+		}}
+	}
+	for name, edit := range map[string]func(*Spec){
+		"flag, no CRS": func(s *Spec) { s.PixelIsPoint = true },
+		"flag, keys without a raster type": func(s *Spec) {
+			s.PixelIsPoint = true
+			s.GeoKeys = &geokeys.Directory{Version: 1, Revision: 1, Keys: []geokeys.Key{
+				{ID: geokeys.GTCitation, ASCII: "my CRS", IsASCII: true},
+			}}
+		},
+		"flag, EPSG":          func(s *Spec) { s.PixelIsPoint, s.EPSG = true, 32610 },
+		"flag and point keys": func(s *Spec) { s.PixelIsPoint, s.GeoKeys = true, pointKeys() },
+		"point keys, no flag": func(s *Spec) { s.GeoKeys = pointKeys() },
+		"EPSG, no flag":       func(s *Spec) { s.EPSG = 32610 },
+	} {
+		for _, gt := range [][6]float64{{100, 10, 0, 200, 0, -10}, {100, 10, 2, 200, 4, -10}} {
+			s := Spec{Width: 32, Height: 32, Bands: 1, DataType: "uint8", BlockSize: 128, Transform: gt}
+			edit(&s)
+			var keys []geokeys.Key
+			if s.GeoKeys != nil {
+				keys = slices.Clone(s.GeoKeys.Keys)
+			}
+			f, _ := open(t, write(t, s, newRamp(t, 32, 32, 1, "uint8")))
+			if got, ok := f.Main().Transform(); !ok || got != gt {
+				t.Errorf("%s: wrote %v, read %v", name, gt, got)
+			}
+			if got := f.Main().PixelIsPoint(); got != s.PixelIsPoint {
+				t.Errorf("%s, %v: reads as point %t", name, gt, got)
+			}
+			if s.GeoKeys != nil && !reflect.DeepEqual(s.GeoKeys.Keys, keys) {
+				t.Errorf("%s: the Spec's own keys are now %+v", name, s.GeoKeys.Keys)
+			}
+		}
+	}
+
+	// GDAL's directory for a point raster without a CRS: one key, in a 1.0 header.
+	s := Spec{Width: 32, Height: 32, Bands: 1, DataType: "uint8", GeoTIFFVersion: "1.1", PixelIsPoint: true}
+	f, _ := open(t, write(t, s, newRamp(t, 32, 32, 1, "uint8")))
+	if d := f.Main().GeoKeys(); d == nil || d.Minor != 0 || len(d.Keys) != 1 {
+		t.Errorf("keys %+v", d)
+	}
+}
+
 func TestMaskRoundTrip(t *testing.T) {
 	src := newRamp(t, 300, 200, 1, "uint8")
 	src.levels = []Size{{150, 100}}
@@ -463,6 +517,88 @@ func TestTempStoreCleanup(t *testing.T) {
 	}
 }
 
+// flat is a Source whose every pixel has one value.
+type flat byte
+
+func (flat) Levels() []Size { return nil }
+
+func (v flat) Read(_ context.Context, _ int, w geotiff.Window) (*zarr.NDArray, error) {
+	return &zarr.NDArray{
+		Shape:    []uint64{1, uint64(w.Height), uint64(w.Width)},
+		DataType: maskType,
+		Data:     bytes.Repeat([]byte{byte(v)}, w.Width*w.Height),
+	}, nil
+}
+
+// held is a Buffer whose first write waits. Write builds its overviews before it
+// writes anything, so two held writes both have theirs in the temporary store.
+type held struct {
+	Buffer
+	once             sync.Once
+	started, release chan struct{}
+}
+
+func (o *held) Write(p []byte) (int, error) {
+	o.once.Do(func() { close(o.started); <-o.release })
+	return o.Buffer.Write(p)
+}
+
+// Writes that share Overviews.Temp, and a prefix in it, keep their own overviews
+// and leave the store holding what it held before them.
+func TestWritesShareATempStore(t *testing.T) {
+	ctx := t.Context()
+	for _, prefix := range []string{"", "shared/tmp"} {
+		temp := zarr.NewMemoryStore()
+		theirs := cmp.Or(prefix, "geotiff-cog-tmp") + "/1/0/000000"
+		if err := temp.Set(ctx, theirs, []byte("not ours")); err != nil {
+			t.Fatal(err)
+		}
+		spec := Spec{Width: 256, Height: 256, Bands: 1, DataType: "uint8", BlockSize: 128,
+			Compress: None, Overviews: Overviews{Resampling: Nearest, Temp: temp, TempPrefix: prefix}}
+		values := []byte{7, 9}
+		outs := make([]*held, len(values))
+		errs := make([]chan error, len(values))
+		for i, v := range values {
+			outs[i] = &held{started: make(chan struct{}), release: make(chan struct{})}
+			errs[i] = make(chan error, 1)
+			go func() { errs[i] <- Write(ctx, outs[i], spec, flat(v)) }()
+			select {
+			case <-outs[i].started:
+			case err := <-errs[i]:
+				t.Fatalf("the write of %d ended before its first byte: %v", v, err)
+			}
+		}
+		keys, err := temp.List(ctx, cmp.Or(prefix, "geotiff-cog-tmp"))
+		if err != nil || len(keys) != 3 {
+			t.Errorf("prefix %q: both writes waiting, the store holds %q (%v)", prefix, keys, err)
+		}
+		for i, v := range values {
+			close(outs[i].release)
+			if err := <-errs[i]; err != nil {
+				t.Errorf("the write of %d: %v", v, err)
+				continue
+			}
+			f, _ := open(t, outs[i].Bytes())
+			for _, img := range f.AllImages() {
+				nd, err := img.Read(ctx, geotiff.Window{}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Count(nd.Data, []byte{v}) != len(nd.Data) {
+					t.Errorf("prefix %q: the file of %d holds %d in IFD %d", prefix, v, nd.Data[0], img.Index())
+				}
+			}
+		}
+		keys, err = temp.List(ctx, "")
+		if err != nil || len(keys) != 1 || keys[0] != theirs {
+			t.Errorf("prefix %q: the store holds %q (%v)", prefix, keys, err)
+		}
+		if got, _, err := temp.Get(ctx, theirs, zarr.ByteRange{}); err != nil || string(got) != "not ours" {
+			t.Errorf("prefix %q: the store's own object is now %q (%v)", prefix, got, err)
+		}
+	}
+}
+
 type failingSource struct {
 	*ramp
 	left int
@@ -498,6 +634,19 @@ func TestBoundedReads(t *testing.T) {
 	want, _ := src.Read(context.Background(), 0, geotiff.Window{Width: 4096, Height: 1024})
 	if !bytes.Equal(nd.Data, want.Data) {
 		t.Error("pixels differ with ReadTiles")
+	}
+
+	// Building overviews keeps to the limit too, and builds the same file.
+	s = Spec{Width: 4000, Height: 600, Bands: 2, DataType: "uint16", BlockSize: 256, Mask: true,
+		Overviews: Overviews{Resampling: Average}}
+	whole := write(t, s, newRamp(t, 4000, 600, 2, "uint16"))
+	src = newRamp(t, 4000, 600, 2, "uint16")
+	s.ReadTiles = 2
+	if !bytes.Equal(write(t, s, src), whole) {
+		t.Error("the file differs with ReadTiles")
+	}
+	if got, limit := src.maxRead.Load(), int64(2*256*256*2*2); got > limit {
+		t.Errorf("largest read %d while building overviews, over %d", got, limit)
 	}
 }
 
@@ -738,6 +887,22 @@ func TestSpecFromImageRoundTrip(t *testing.T) {
 	b, _ := g.Main().Read(ctx, geotiff.Window{}, nil)
 	if !bytes.Equal(a.Data, b.Data) {
 		t.Error("pixels differ")
+	}
+}
+
+// A palette image is refused, and not copied as indices without their colours.
+func TestSpecFromImagePalette(t *testing.T) {
+	s := Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16}
+	data := write(t, s, newRamp(t, 16, 16, 1, "uint8"))
+	// The Photometric entry: tag 262, a SHORT, one value, MinIsBlack.
+	i := bytes.Index(data, []byte{0x06, 0x01, 3, 0, 1, 0, 0, 0, geotiff.PhotometricMinIsBlack, 0})
+	if i < 0 {
+		t.Fatal("no Photometric entry")
+	}
+	data[i+8] = geotiff.PhotometricPalette
+	f, _ := open(t, data)
+	if _, err := SpecFromImage(f.Main()); !errors.Is(err, geotiff.ErrUnsupported) {
+		t.Errorf("a palette image: %v", err)
 	}
 }
 

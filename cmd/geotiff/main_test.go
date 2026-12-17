@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -165,6 +168,192 @@ func TestTranslate(t *testing.T) {
 	}
 	if err := runTranslate(ctx, []string{in}); err == nil {
 		t.Error("no error without OUT")
+	}
+}
+
+// A translate that fails, or that is given its input as its output, leaves every
+// file that was there before it as it was, and nothing else beside them.
+func TestTranslateKeepsExistingFiles(t *testing.T) {
+	ctx := t.Context()
+	in := makeFile(t)
+	source, err := os.ReadFile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := func(t *testing.T, path string) {
+		t.Helper()
+		if code, err := runValidate(ctx, []string{"-q", path}, io.Discard); code != 0 || err != nil {
+			t.Errorf("%s fails validation (%d, %v)", filepath.Base(path), code, err)
+		}
+	}
+	holds := func(t *testing.T, path string, want []byte) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s holds %d bytes, not the %d it had (%v)", filepath.Base(path), len(got), len(want), err)
+		}
+	}
+	names := func(t *testing.T, dir string, want ...string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("the directory holds %v, not %v", got, want)
+		}
+	}
+
+	t.Run("failures", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "out.tif")
+		previous := []byte("previous export")
+		if err := os.WriteFile(out, previous, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The tiles at the end of this copy are missing, so the write fails part way.
+		cut := filepath.Join(dir, "cut.tif")
+		if err := os.WriteFile(cut, source[:len(source)/2], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"-compress", "jpeg", in, out}, {cut, out}, {cut, cut}} {
+			if err := runTranslate(ctx, args); err == nil {
+				t.Errorf("translate %v succeeded", args)
+			}
+		}
+		holds(t, out, previous)
+		holds(t, cut, source[:len(source)/2])
+		names(t, dir, "cut.tif", "out.tif")
+	})
+
+	t.Run("replaces", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "out.tif")
+		if err := os.WriteFile(out, []byte("previous export"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runTranslate(ctx, []string{in, out}); err != nil {
+			t.Fatal(err)
+		}
+		valid(t, out)
+		if fi, err := os.Stat(out); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("the replaced file's mode is %v (%v)", fi.Mode(), err)
+		}
+		names(t, dir, "out.tif")
+	})
+
+	t.Run("same path", func(t *testing.T) {
+		in := makeFile(t)
+		if err := runTranslate(ctx, []string{in, in}); err != nil {
+			t.Fatal(err)
+		}
+		valid(t, in)
+		names(t, filepath.Dir(in), "in.tif")
+	})
+
+	// Another name for the input gets the copy, and the input stays as it was.
+	t.Run("hard link", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "alias.tif")
+		if err := os.Link(in, out); err != nil {
+			t.Skip(err)
+		}
+		if err := runTranslate(ctx, []string{in, out}); err != nil {
+			t.Fatal(err)
+		}
+		holds(t, in, source)
+		valid(t, out)
+	})
+
+	// A link is followed, so one to the input is the same path again.
+	t.Run("symbolic link", func(t *testing.T) {
+		in := makeFile(t)
+		out := filepath.Join(t.TempDir(), "alias.tif")
+		if err := os.Symlink(in, out); err != nil {
+			t.Skip(err)
+		}
+		if err := runTranslate(ctx, []string{"-blocksize", "128", in, out}); err != nil {
+			t.Fatal(err)
+		}
+		valid(t, in)
+		if fi, err := os.Lstat(out); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("the link is now %v (%v)", fi.Mode(), err)
+		}
+		f, err := open(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w, _ := f.Main().TileSize(); w != 128 {
+			t.Errorf("the link's target was not rewritten: its tiles are %d wide", w)
+		}
+		names(t, filepath.Dir(in), "in.tif")
+		names(t, filepath.Dir(out), "alias.tif")
+	})
+}
+
+// A file whose chain of IFDs is cut short opens with a warning and without its
+// overviews. translate does not write a copy of what is left unless it is told to.
+func TestTranslateStopsAtWarnings(t *testing.T) {
+	ctx := t.Context()
+	data, err := os.ReadFile(makeFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first IFD's offset to the next one is after its 12-byte entries.
+	first := binary.LittleEndian.Uint32(data[4:])
+	next := first + 2 + 12*uint32(binary.LittleEndian.Uint16(data[first:]))
+	binary.LittleEndian.PutUint32(data[next:], uint32(len(data))+1000)
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in.tif"), filepath.Join(dir, "out.tif")
+	if err := os.WriteFile(in, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := open(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Warnings()) == 0 || len(f.Main().Overviews()) != 0 {
+		t.Fatalf("the cut file opened with warnings %q and %d overviews", f.Warnings(), len(f.Main().Overviews()))
+	}
+
+	if err := runTranslate(ctx, []string{in, out}); err == nil || !strings.Contains(err.Error(), "-ignore-warnings") {
+		t.Errorf("translate without the flag: %v", err)
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Error("the refused translate wrote a file")
+	}
+	if err := runTranslate(ctx, []string{"-ignore-warnings", "-resampling", "nearest", in, out}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := open(ctx, out); err != nil {
+		t.Error(err)
+	}
+}
+
+// A palette's colours can't be written, so translate refuses the file.
+func TestTranslateRefusesAPalette(t *testing.T) {
+	data, err := os.ReadFile(makeFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The Photometric entry: tag 262, a SHORT, one value, MinIsBlack.
+	i := bytes.Index(data, []byte{0x06, 0x01, 3, 0, 1, 0, 0, 0, geotiff.PhotometricMinIsBlack, 0})
+	if i < 0 {
+		t.Fatal("no Photometric entry")
+	}
+	data[i+8] = geotiff.PhotometricPalette
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in.tif"), filepath.Join(dir, "out.tif")
+	if err := os.WriteFile(in, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTranslate(t.Context(), []string{in, out}); !errors.Is(err, geotiff.ErrUnsupported) {
+		t.Errorf("translate of a palette: %v", err)
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Error("the refused translate wrote a file")
 	}
 }
 

@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -408,6 +409,7 @@ func runTranslate(ctx context.Context, args []string) error {
 	overviewMode := fs.String("overviews", "AUTO", "AUTO, IGNORE_EXISTING, FORCE_USE_EXISTING or NONE")
 	bigtiff := fs.String("bigtiff", "AUTO", "AUTO, YES or NO")
 	epsg := fs.Int("epsg", 0, "write this EPSG code instead of the file's CRS")
+	ignoreWarnings := fs.Bool("ignore-warnings", false, "write OUT even when IN opened with warnings")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -417,6 +419,12 @@ func runTranslate(ctx context.Context, args []string) error {
 	f, err := open(ctx, fs.Arg(0))
 	if err != nil {
 		return err
+	}
+	for _, s := range f.Warnings() {
+		fmt.Fprintln(os.Stderr, "geotiff: warning:", s)
+	}
+	if len(f.Warnings()) > 0 && !*ignoreWarnings {
+		return errors.New("IN opened with warnings, so a copy may lack its overviews or its mask; -ignore-warnings writes it anyway")
 	}
 	img := f.Main()
 	spec, err := cog.SpecFromImage(img)
@@ -443,15 +451,42 @@ func runTranslate(ctx context.Context, args []string) error {
 		spec.EPSG = *epsg
 		spec.GeoKeys = nil
 	}
-	out, err := os.Create(fs.Arg(1))
+	return replaceFile(fs.Arg(1), func(out *os.File) error {
+		return cog.Write(ctx, cog.NewFileOutput(out), spec, cog.NewImageSource(img))
+	})
+}
+
+// replaceFile puts what write writes at path, once all of it is written. The file is
+// made beside path and renamed over it, so until write has succeeded, and after it
+// has failed, whatever was at path is as it was, even when write is reading from it.
+// A symbolic link at path is followed. A device is written in place.
+func replaceFile(path string, write func(*os.File) error) error {
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
+	old, err := os.Stat(path)
+	if err == nil && !old.Mode().IsRegular() {
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		return errors.Join(write(f), f.Close())
+	}
+	f, err := os.OpenFile(path+"."+rand.Text()+".tmp", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return err
 	}
-	werr := cog.Write(ctx, cog.NewFileOutput(out), spec, cog.NewImageSource(img))
-	cerr := out.Close()
-	if werr != nil {
-		os.Remove(fs.Arg(1))
-		return werr
+	if old != nil {
+		err = f.Chmod(old.Mode().Perm())
 	}
-	return cerr
+	if err == nil {
+		err = write(f)
+	}
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+	}
+	return err
 }
