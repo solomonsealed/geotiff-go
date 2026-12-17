@@ -174,6 +174,9 @@ Python and changes no files. The live comparison with GDAL is described in
 [consistency](consistency/README.md). `examples/worker` is a module of its own, which
 CI's `worker` job checks.
 
+See [Contributing](CONTRIBUTING.md) for the review checklist, Worker checks,
+and downstream release testing.
+
 ## Licence
 
 MIT, copyright Lucas Bradley. The LZW and PackBits encoders and the floating-point
