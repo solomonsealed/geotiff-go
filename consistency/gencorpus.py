@@ -229,6 +229,14 @@ def gen_cog_options(c):
     make("coggeo_rotated.tif", dict(crs="EPSG:32610", transform=Affine(10, 3, 500000, -2, -10, 4000000)), epsg=32610)
     make("coggeo_southup.tif", dict(crs="EPSG:32610", transform=Affine(10, 0, 500000, 0, 10, 4000000)), epsg=32610)
     make("coggeo_point.tif", dict(crs="EPSG:32610", transform=UTM), tags=dict(AREA_OR_POINT="Point"), epsg=32610)
+    # Pixel-is-point without a CRS: the raster type is the only GeoKey. These are
+    # written from memory, because GDAL reads those keys back from a GeoTIFF as a
+    # local CRS, and a copy of one has that CRS's keys too.
+    for name, transform in (("coggeo_point_nocrs.tif", UTM), ("coggeo_point_nocrs_rotated.tif", Affine(10, 3, 500000, -2, -10, 4000000))):
+        out = c.add(name, "cog", dtype="uint8", bands=1, compress="LZW", predictor=1, blocksize=COG_BLOCK, resampling="NEAREST", no_crs=True)
+        with rasterio.open(out, "w", driver="COG", width=w, height=h, count=1, dtype="uint8", transform=transform, compress="LZW", blocksize=COG_BLOCK, overview_resampling="NEAREST") as d:
+            d.write(pixels("uint8", 1, h, w, seed=seed_of("opts", name)))
+            d.update_tags(AREA_OR_POINT="Point")
     make(
         "coggeo_userdefined.tif",
         dict(crs="+proj=lcc +lat_1=30 +lat_2=60 +lat_0=45 +lon_0=-100 +x_0=10 +y_0=20 +datum=WGS84 +units=m", transform=from_origin(1000, 2000, 30, 30)),
@@ -477,6 +485,10 @@ def gen_georef(c):
     )
     out = c.add("geo_point.tif", "georef", area_or_point="Point")
     with rasterio.open(out, "w", driver="GTiff", width=W, height=H, count=1, dtype="uint8", crs="EPSG:32610", transform=UTM) as d:
+        d.write(data)
+        d.update_tags(AREA_OR_POINT="Point")
+    out = c.add("geo_point_nocrs.tif", "georef", area_or_point="Point")
+    with rasterio.open(out, "w", driver="GTiff", width=W, height=H, count=1, dtype="uint8", transform=UTM) as d:
         d.write(data)
         d.update_tags(AREA_OR_POINT="Point")
     out = c.add("geo_gcps.tif", "georef", gcps=True)

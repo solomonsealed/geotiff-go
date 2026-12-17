@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -255,26 +257,59 @@ func (s *summaryCounts) add(f func(*summaryCounts)) {
 
 var summary summaryCounts
 
+// lines says what the tests compared, for the end of a run.
+func (s *summaryCounts) lines() []string {
+	var out []string
+	if s.files > 0 {
+		out = append(out, fmt.Sprintf("consistency: %d files, %d IFDs, %d block offsets and sizes, %d images and %d windows (%d pixels) identical, %d masks identical, %d files both refused, %d reads both refused, %d files refused by Go only as unsupported",
+			s.files, s.ifds, s.blocks, s.images, s.windows, s.pixels, s.masks, s.refused, s.readsRefused, s.unsupported))
+	}
+	if s.validatorFiles > 0 {
+		out = append(out, fmt.Sprintf("consistency: %d files validated by both validators, %d messages identical", s.validatorFiles, s.validatorMessages))
+	}
+	if s.written > 0 {
+		out = append(out, fmt.Sprintf("consistency: %d COGs written, %d byte-identical to GDAL's, %d value-identical, %d passed both validators",
+			s.written, s.byteIdentical, s.valueIdentical, s.validated))
+	}
+	if s.overviewLevels > 0 {
+		out = append(out, fmt.Sprintf("consistency: %d built overview levels compared, %d identical", s.overviewLevels, s.overviewIdentical))
+	}
+	if s.epsgKeys > 0 {
+		out = append(out, fmt.Sprintf("consistency: GeoKeys identical for %d EPSG codes", s.epsgKeys))
+	}
+	return out
+}
+
+// summaryFile holds where the recordings were made and the summary that run ended
+// with.
+const summaryFile = "testdata/summary.txt"
+
+const platform = runtime.GOOS + "/" + runtime.GOARCH
+
+// sameAsRecorded reports whether a replay may end with these lines. A check whose
+// answer is not in the recordings is left out without failing its test, because a Go
+// compressor may write other bytes on another processor. Where the recordings were
+// made nothing differs, so there a replay has to end as the recorded run did.
+func sameAsRecorded(lines []string) bool {
+	data, err := os.ReadFile(summaryFile)
+	if err != nil {
+		fmt.Println("consistency:", err)
+		return false
+	}
+	want := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if slices.Equal(want[1:], lines) {
+		return true
+	}
+	fmt.Printf("consistency: the recorded run, on %s, ended with:\n%s\n", want[0], strings.Join(want[1:], "\n"))
+	return want[0] != platform
+}
+
 func TestMain(m *testing.M) {
 	flag.Parse()
 	code := m.Run()
-	s := &summary
-	if s.files > 0 {
-		fmt.Printf("consistency: %d files, %d IFDs, %d block offsets and sizes, %d images and %d windows (%d pixels) identical, %d masks identical, %d files both refused, %d reads both refused, %d files refused by Go only as unsupported\n",
-			s.files, s.ifds, s.blocks, s.images, s.windows, s.pixels, s.masks, s.refused, s.readsRefused, s.unsupported)
-	}
-	if s.validatorFiles > 0 {
-		fmt.Printf("consistency: %d files validated by both validators, %d messages identical\n", s.validatorFiles, s.validatorMessages)
-	}
-	if s.written > 0 {
-		fmt.Printf("consistency: %d COGs written, %d byte-identical to GDAL's, %d value-identical, %d passed both validators\n",
-			s.written, s.byteIdentical, s.valueIdentical, s.validated)
-	}
-	if s.overviewLevels > 0 {
-		fmt.Printf("consistency: %d built overview levels compared, %d identical\n", s.overviewLevels, s.overviewIdentical)
-	}
-	if s.epsgKeys > 0 {
-		fmt.Printf("consistency: GeoKeys identical for %d EPSG codes\n", s.epsgKeys)
+	lines := summary.lines()
+	for _, l := range lines {
+		fmt.Println(l)
 	}
 	if theOracle != nil {
 		if theOracle.cmd != nil {
@@ -283,11 +318,20 @@ func TestMain(m *testing.M) {
 			theOracle.cmd.Wait()
 		}
 		if *record && code == 0 {
-			if err := theOracle.saveRecordings(); err != nil {
+			err := theOracle.saveRecordings()
+			if err == nil {
+				err = os.WriteFile(summaryFile, []byte(platform+"\n"+strings.Join(lines, "\n")+"\n"), 0o644)
+			}
+			if err != nil {
 				fmt.Fprintln(os.Stderr, "saving recordings:", err)
 				code = 1
 			}
 		}
+	}
+	// A replay of every test, once, compared what the recorded run did.
+	set := func(name string) string { return flag.Lookup(name).Value.String() }
+	if code == 0 && !live() && set("test.run") == "" && set("test.skip") == "" && set("test.list") == "" && set("test.count") == "1" && !sameAsRecorded(lines) {
+		code = 1
 	}
 	cleanTemp()
 	os.Exit(code)

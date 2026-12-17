@@ -39,9 +39,9 @@ skip.
 A run takes about two minutes, nearly all of it `TestEPSGTable`, and ends with:
 
 ```
-consistency: 1224 files, 1866 IFDs, 8708 block offsets and sizes, 1851 images and 5553 windows (20482664 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
-consistency: 1140 files validated by both validators, 223 messages identical
-consistency: 572 COGs written, 356 byte-identical to GDAL's, 216 value-identical, 572 passed both validators
+consistency: 1227 files, 1871 IFDs, 8719 block offsets and sizes, 1856 images and 5568 windows (20504264 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
+consistency: 1142 files validated by both validators, 223 messages identical
+consistency: 574 COGs written, 358 byte-identical to GDAL's, 216 value-identical, 574 passed both validators
 consistency: 244 built overview levels compared, 244 identical
 consistency: GeoKeys identical for 15446 EPSG codes
 ```
@@ -50,8 +50,10 @@ Without `GEOTIFF_PYTHON` the same tests replay `testdata/recordings.jsonl.gz`, k
 a hash of each request, so they need neither Python nor GDAL. A validator's answer about
 a Go-written file is keyed by the file's hash. If a Go compressor's output changes, for
 example on another processor, that answer isn't recorded and the check is left out, and
-the other comparisons of that file still run. After changing the corpus or the oracle,
-regenerate and re-record:
+the other comparisons of that file still run. `testdata/summary.txt` holds the lines the
+recorded run ended with. On arm64 macOS, where the recordings were made, a replay of
+every test that ends with other lines fails; elsewhere it prints both. After changing
+the corpus or the oracle, regenerate and re-record:
 
 ```sh
 .venv/bin/python consistency/gencorpus.py
@@ -62,14 +64,14 @@ GEOTIFF_PYTHON=.venv/bin/python GEOTIFF_GDAL_PYTHON=... go test ./consistency/ -
 
 ## The corpus
 
-`gencorpus.py` writes `testdata/corpus.zip`, 1224 files and 11 MB, with what made each
+`gencorpus.py` writes `testdata/corpus.zip`, 1227 files and 11 MB, with what made each
 file in its `manifest.json`:
 
 | Files | What they vary |
 |---|---|
 | `m_*` | Data type x compression x predictor x layout (strips, tiles, COG) x interleave, with byte order and BigTIFF rotating through them |
 | `cogov_*` | COGs with overviews, for every data type, compression and predictor, and in both interleaves |
-| `cogcrs_*`, `coggeo_*`, `cogmeta_*`, `cogbands_*`, `cognd_*`, `cogblock_*`, `coglevel_*`, `cogovr_*` | What a `Spec` can ask for: CRSs, GeoTIFF 1.1, rotated and south-up transforms, pixel-is-point, metadata, photometric, nodata formats, block sizes, levels, overview modes, a side over 65535 |
+| `cogcrs_*`, `coggeo_*`, `cogmeta_*`, `cogbands_*`, `cognd_*`, `cogblock_*`, `coglevel_*`, `cogovr_*` | What a `Spec` can ask for: CRSs, GeoTIFF 1.1, rotated and south-up transforms, pixel-is-point with and without a CRS, metadata, photometric, nodata formats, block sizes, levels, overview modes, a side over 65535 |
 | `ov_*` | Built overviews: every data type and method, odd sizes, nodata, masks, alpha, band interleave |
 | `sparse_*` | Tiles never written, which read as nodata, including 64-bit values a double can't hold |
 | `mask_*`, `cogmask_*` | Internal masks |

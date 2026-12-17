@@ -140,9 +140,12 @@ type Overviews struct {
 	// smallest fits in one tile.
 	Count int
 	// Temp holds the encoded overview tiles while they wait for their place in
-	// the file, about a third of the output's size. The default is memory.
+	// the file, about a third of the output's size. The default is memory. Writes
+	// can share a store, and a prefix in it: each names its objects apart.
 	Temp zarr.WritableStore
-	// TempPrefix is put before the temporary keys. They are deleted at the end.
+	// TempPrefix is put before the temporary keys; the default is
+	// "geotiff-cog-tmp". They are deleted at the end, and a write that is killed
+	// leaves its own behind.
 	TempPrefix string
 	// TempSegment is how much a temporary object holds; the default is 2 MiB. Each
 	// level holds up to this much in memory.
@@ -194,6 +197,8 @@ type Spec struct {
 	// identity mean none, as they do to GDAL.
 	Transform [6]float64
 	// PixelIsPoint records that pixel coordinates are centres (AREA_OR_POINT=Point).
+	// It decides GTRasterTypeGeoKey, whatever GeoKeys holds for it, and without
+	// a CRS that key is the only one written.
 	PixelIsPoint bool
 
 	// Metadata holds dataset items for the GDAL_METADATA tag. TIFFTAG_ items
@@ -226,7 +231,8 @@ type Spec struct {
 	// ReadTiles limits one Source.Read to about this many tiles' worth of pixels. The
 	// default, 0, reads a whole row of tiles at once, which suits most sources. Set
 	// it for an image too wide for a row of tiles to fit in memory; it costs more
-	// reads.
+	// reads. It limits the reads and not what building overviews holds: at least
+	// 64 rows of full resolution, and a row of tiles of each level it builds.
 	ReadTiles int
 
 	overviewLevels int // set by Write, for the metadata

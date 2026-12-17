@@ -76,6 +76,9 @@ func SpecFromImage(img *geotiff.Image) (Spec, error) {
 	if img.DataType() == "" || img.DataType() == "bool" {
 		return Spec{}, fmt.Errorf("%w: %d-bit samples of format %d", geotiff.ErrUnsupported, img.BitsPerSample(), img.SampleFormat())
 	}
+	if img.Photometric() == geotiff.PhotometricPalette {
+		return Spec{}, fmt.Errorf("%w: a palette, whose ColorMap would not be written", geotiff.ErrUnsupported)
+	}
 	s := Spec{
 		Width:       img.Width(),
 		Height:      img.Height(),
@@ -203,8 +206,8 @@ type FileOutput struct {
 	pos int64
 }
 
-// NewFileOutput returns an Output that writes to f from its current position, which
-// must be the start of the output.
+// NewFileOutput returns an Output that writes to f from offset 0, wherever its
+// current position is.
 func NewFileOutput(f *os.File) *FileOutput { return &FileOutput{f: f} }
 
 // Write implements Output.

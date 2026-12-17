@@ -51,7 +51,7 @@ func specFor(t *testing.T, img *geotiff.Image, e manifestEntry) cog.Spec {
 	}
 	s.BlockSize = e.BlockSize
 	s.Level = e.Level
-	if e.EPSG != 0 {
+	if e.EPSG != 0 || e.NoCRS {
 		s.EPSG = e.EPSG
 		s.GeoKeys = nil
 	}

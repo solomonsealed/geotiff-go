@@ -2,6 +2,7 @@ package cog
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 
 	geotiff "github.com/solomonsealed/geotiff-go"
@@ -126,7 +127,7 @@ func (t *tempStream) flush(ctx context.Context) error {
 	if len(t.buf) == 0 {
 		return nil
 	}
-	key := fmt.Sprintf("%s/%06d", t.base, len(t.keys))
+	key := fmt.Sprintf("%s-%06d", t.base, len(t.keys))
 	if err := t.b.temp.Set(ctx, key, t.buf); err != nil {
 		return fmt.Errorf("cog: writing temporary overview tiles: %w", err)
 	}
@@ -192,6 +193,8 @@ func newBuilder(w *writer) (*builder, error) {
 	if b.prefix == "" {
 		b.prefix = "geotiff-cog-tmp"
 	}
+	// This write's objects have a name of their own, so writes can share a store.
+	name := rand.Text()
 	srcW, srcH := s.Width, s.Height
 	planar := w.plan.levels[0].image.planar
 	for i := 1; i < len(w.plan.levels); i++ {
@@ -227,7 +230,7 @@ func newBuilder(w *writer) (*builder, error) {
 			n = l.image.bands
 		}
 		for k := range n {
-			lvl.stream = append(lvl.stream, &tempStream{b: b, base: fmt.Sprintf("%s/%d/%d", b.prefix, i, k)})
+			lvl.stream = append(lvl.stream, &tempStream{b: b, base: fmt.Sprintf("%s/%d/%d/%s", b.prefix, i, k, name)})
 		}
 		b.levels = append(b.levels, lvl)
 		srcW, srcH = l.image.width, l.image.height
@@ -282,38 +285,40 @@ func (b *builder) runBands(ctx context.Context, bands []int) error {
 			lvl.in.mask = []byte{}
 		}
 	}
-	// One read holds about as much as the second pass's reads will.
-	rowsPerRead := s.BlockSize
+	// One read holds about as much as the second pass's reads will. The levels take
+	// whole rows, so rows that hold more than that are read a few columns at a time.
+	rowsPerRead, colsPerRead := s.BlockSize, s.Width
 	if s.ReadTiles > 0 {
-		rowsPerRead = max(2*buildStepRows, min(rowsPerRead, s.ReadTiles*s.BlockSize*s.BlockSize/s.Width))
+		pixels := s.ReadTiles * s.BlockSize * s.BlockSize
+		rowsPerRead = max(2*buildStepRows, min(rowsPerRead, pixels/s.Width))
+		colsPerRead = pixels / rowsPerRead
+	}
+	band := -1
+	if len(bands) == 1 && s.Bands > 1 {
+		band = bands[0]
 	}
 	for y := 0; y < s.Height; y += rowsPerRead {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		h := min(rowsPerRead, s.Height-y)
-		win := geotiff.Window{Row: y, Width: s.Width, Height: h}
+		data, err := readRows(s.Width, y, h, colsPerRead, size, func(win geotiff.Window) ([]byte, error) {
+			return w.readPixels(0, band, win)
+		})
+		if err != nil {
+			return err
+		}
 		planes := make([][]byte, len(bands))
-		if len(bands) == 1 && s.Bands > 1 {
-			data, err := w.readPixels(0, bands[0], win)
-			if err != nil {
-				return err
-			}
-			planes[0] = data
-		} else {
-			data, err := w.readPixels(0, -1, win)
-			if err != nil {
-				return err
-			}
-			plane := h * s.Width * size
-			for i := range bands {
-				planes[i] = data[i*plane : (i+1)*plane]
-			}
+		plane := h * s.Width * size
+		for i := range bands {
+			planes[i] = data[i*plane : (i+1)*plane]
 		}
 		var mask []byte
 		if w.plan.levels[1].mask != nil {
-			var err error
-			if mask, err = w.readMask(0, win); err != nil {
+			mask, err = readRows(s.Width, y, h, colsPerRead, 1, func(win geotiff.Window) ([]byte, error) {
+				return w.readMask(0, win)
+			})
+			if err != nil {
 				return err
 			}
 		}
@@ -335,6 +340,31 @@ func (b *builder) runBands(ctx context.Context, bands []int) error {
 		}
 	}
 	return nil
+}
+
+// readRows reads rows of the whole width, cols columns at a time, and returns what
+// one read of them would: lines of width pixels, each pixel of size bytes.
+func readRows(width, row, rows, cols, size int, read func(geotiff.Window) ([]byte, error)) ([]byte, error) {
+	win := geotiff.Window{Row: row, Width: width, Height: rows}
+	if cols >= width {
+		return read(win)
+	}
+	var out []byte
+	for ; win.Col < width; win.Col += cols {
+		win.Width = min(cols, width-win.Col)
+		part, err := read(win)
+		if err != nil {
+			return nil, err
+		}
+		line := win.Width * size
+		if out == nil {
+			out = make([]byte, len(part)/line*width*size)
+		}
+		for i := 0; i*line < len(part); i++ {
+			copy(out[(i*width+win.Col)*size:], part[i*line:(i+1)*line])
+		}
+	}
+	return out, nil
 }
 
 // feed gives rows to a level, which builds what it can and feeds the next level.

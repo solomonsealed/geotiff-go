@@ -18,9 +18,9 @@ binaries.
 It is checked against GDAL, the way zarr-go is checked against zarr-python:
 
 ```
-consistency: 1224 files, 1866 IFDs, 8708 block offsets and sizes, 1851 images and 5553 windows (20482664 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
-consistency: 1140 files validated by both validators, 223 messages identical
-consistency: 572 COGs written, 356 byte-identical to GDAL's, 216 value-identical, 572 passed both validators
+consistency: 1227 files, 1871 IFDs, 8719 block offsets and sizes, 1856 images and 5568 windows (20504264 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
+consistency: 1142 files validated by both validators, 223 messages identical
+consistency: 574 COGs written, 358 byte-identical to GDAL's, 216 value-identical, 574 passed both validators
 consistency: 244 built overview levels compared, 244 identical
 consistency: GeoKeys identical for 15446 EPSG codes
 ```
@@ -130,8 +130,10 @@ was not measured.
 | 12000 x 12000 `uint16`, Deflate, overviews built with average, temp store outside Go, `ReadTiles: 8` | 75 MiB |
 | 20000 x 8000 `float32`, Deflate, overviews built with average, temp store outside Go, `ReadTiles: 8` | 118 MiB |
 
-Each level holds a row of its tiles while building, so wide images use the most, and
-the default temporary store is memory: in a Worker, set `Overviews.Temp` to R2.
+Each level holds a row of its tiles while building, and the pass that feeds them
+holds at least 64 rows of full resolution, so wide images use the most: `ReadTiles`
+limits each read of the source and not what is held. The default temporary store is
+memory: in a Worker, set `Overviews.Temp` to R2, which writes can share.
 
 Reading a COG takes about 140 KB of gzipped WebAssembly on top of zarr-go, and writing
 and validating about 315 KB more, of which 116 KB is the EPSG table.
