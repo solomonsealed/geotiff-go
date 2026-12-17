@@ -37,7 +37,6 @@ jobs:
       - run: go test -race -timeout 30m ./...
       - run: GOOS=js GOARCH=wasm go build ./...
       - run: GOOS=wasip1 GOARCH=wasm go build ./...
-      - run: cd examples/worker && ./build.sh
 
   fuzz:
     # A short run of every target, to catch what a change breaks at once.
@@ -91,12 +90,25 @@ jobs:
           go test ./consistency/ -timeout 30m -v 2>&1 | tail -40
         shell: bash
 
-  size:
-    # What a Worker gains, recorded with each run.
+  worker:
+    # The Worker example is a module of its own, which the root's commands skip. Its
+    # go.mod replaces geotiff-go with ../.., so it builds this checkout. build.sh puts
+    # what it built and the size of app.wasm in the job summary.
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/worker
+    env:
+      GOWORK: "off"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: cd examples/worker && ./build.sh
+          cache-dependency-path: examples/worker/go.sum
+      - run: go mod tidy -diff
+      # main.go builds only for js/wasm, so a native vet sees no packages.
+      - run: GOOS=js GOARCH=wasm go vet ./...
+      - run: ./build.sh
+      # build/ and anything else the build writes stay out of Git.
+      - run: test -z "$(git status --porcelain)" || { git status --short; exit 1; }
