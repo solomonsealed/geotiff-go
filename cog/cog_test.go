@@ -847,6 +847,129 @@ func TestValidateFindings(t *testing.T) {
 	}
 }
 
+// countingStore counts the requests made of a store, and fails those that refuse
+// matches.
+type countingStore struct {
+	zarr.Store
+	requests atomic.Int64
+	refuse   func(zarr.ByteRange) bool
+}
+
+func (s *countingStore) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	s.requests.Add(1)
+	if s.refuse != nil && s.refuse(r) {
+		return nil, false, fmt.Errorf("refused %v", r)
+	}
+	return s.Store.Get(ctx, key, r)
+}
+
+// The full check reads a block's trailer and the leader after it in one request.
+// Reading each by itself took 132 requests for the file of 64 tiles, and 348 for
+// the one with overviews and a mask.
+func TestFullValidationRequests(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		spec Spec
+		// most is the most requests Validate may make: four for the quick check
+		// (Open, the .ovr sidecar and two for the ghost area), the .msk sidecar
+		// if there is a mask, and one more than there are blocks.
+		most int64
+	}{
+		{"64 tiles", Spec{Width: 1024, Height: 1024, Bands: 1, DataType: "uint8", BlockSize: 128,
+			Overviews: Overviews{Mode: OverviewsNone}}, 64 + 5},
+		{"overviews and a mask", Spec{Width: 1024, Height: 1024, Bands: 1, DataType: "uint8", BlockSize: 128,
+			Mask: true, Overviews: Overviews{Resampling: Nearest}}, 2*(64+16+4+1) + 6},
+	} {
+		_, st := open(t, write(t, tc.spec, newRamp(t, 1024, 1024, 1, "uint8")))
+		var first *Report
+		for _, concurrency := range []int{1, 8} {
+			cs := &countingStore{Store: st}
+			r, err := Validate(ctx, cs, "f.tif", &ValidateOptions{Full: true, Open: &geotiff.Options{Concurrency: concurrency}})
+			if err != nil || !r.Valid() {
+				t.Fatalf("%s: %v %+v", tc.name, err, r)
+			}
+			if got := cs.requests.Load(); got > tc.most {
+				t.Errorf("%s, concurrency %d: %d requests, more than %d", tc.name, concurrency, got, tc.most)
+			}
+			if first == nil {
+				first = r
+			} else if !reflect.DeepEqual(r, first) {
+				t.Errorf("%s: concurrency %d reports %+v, and 1 reports %+v", tc.name, concurrency, r, first)
+			}
+		}
+	}
+}
+
+// The full check reports broken leaders and trailers in the script's order and
+// words, whether the reads are merged or not, and a read that fails is an error
+// after a few requests, not one for each block.
+func TestFullValidationMessages(t *testing.T) {
+	ctx := context.Background()
+	s := Spec{Width: 1024, Height: 1024, Bands: 1, DataType: "uint8", BlockSize: 128,
+		Mask: true, Overviews: Overviews{Resampling: Nearest}}
+	data := write(t, s, newRamp(t, 1024, 1024, 1, "uint8"))
+	f, _ := open(t, data)
+	main, ov := f.Main(), f.Main().Overviews()[0]
+	off, count, err := main.BlockInfo(ctx, 1, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maskOff, maskCount, err := ov.Mask().BlockInfo(ctx, 0, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The high byte of a leader, and the last byte of a trailer.
+	for _, i := range []int64{off - 1, off + count + 3, maskOff - 1, maskOff + maskCount + 3} {
+		data[i] ^= 0xff
+	}
+	want := []string{
+		fmt.Sprintf("Main resolution image: for block (1, 1), size in leader bytes is %d instead of %d", uint32(count)^0xff000000, count),
+		"Main resolution image: for block (1, 1), trailer bytes are invalid",
+		fmt.Sprintf("Mask band of overview 0: for block (0, 1), size in leader bytes is %d instead of %d", uint32(maskCount)^0xff000000, maskCount),
+		"Mask band of overview 0: for block (0, 1), trailer bytes are invalid",
+	}
+	st := zarr.NewMemoryStore()
+	st.Set(ctx, "f.tif", data)
+	quick, err := Validate(ctx, st, "f.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Refusing the merged reads, with concurrency 1, stops the prefetch at the
+	// first, and the check reads the leaders and trailers one by one, as before.
+	merged := func(r zarr.ByteRange) bool { return r.Offset >= quick.HeadersSize()-4 && r.Length != 4 && r.Length != 8 }
+	for _, c := range []struct {
+		name        string
+		concurrency int
+		refuse      func(zarr.ByteRange) bool
+	}{
+		{"merged", 1, nil},
+		{"merged, concurrently", 8, nil},
+		{"one at a time", 1, merged},
+	} {
+		r, err := Validate(ctx, &countingStore{Store: st, refuse: c.refuse}, "f.tif",
+			&ValidateOptions{Full: true, Open: &geotiff.Options{Concurrency: c.concurrency}})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !slices.Equal(r.Errors, want) {
+			t.Errorf("%s: errors\n%s\nwant\n%s", c.name, strings.Join(r.Errors, "\n"), strings.Join(want, "\n"))
+		}
+	}
+
+	// A store that fails every read of the imagery costs one failed request for
+	// each request in flight, and the check's own.
+	for _, concurrency := range []int{1, 8} {
+		cs := &countingStore{Store: st, refuse: func(r zarr.ByteRange) bool { return r.Offset >= quick.HeadersSize()-4 }}
+		if _, err := Validate(ctx, cs, "f.tif", &ValidateOptions{Full: true, Open: &geotiff.Options{Concurrency: concurrency}}); err == nil {
+			t.Errorf("concurrency %d: no error", concurrency)
+		}
+		if got, most := cs.requests.Load(), int64(5+concurrency+1); got > most {
+			t.Errorf("concurrency %d: %d requests, more than %d", concurrency, got, most)
+		}
+	}
+}
+
 func TestSpecFromImageRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	scale := 0.5
