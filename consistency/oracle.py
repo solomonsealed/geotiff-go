@@ -316,6 +316,30 @@ def op_epsg_lines(req):
 OPS = {k[3:]: v for k, v in list(globals().items()) if k.startswith("op_")}
 
 
+def without_root(v, root):
+    """v with the directory of the files asked about named ROOT. GDAL quotes a
+    file's path in some of its errors, and the directory is a new temporary one
+    in every run, so an answer would otherwise change with nothing else."""
+    if not root:
+        return v
+    # On macOS the temporary directory is under a symbolic link, and the longer
+    # name has to go first.
+    roots = sorted({root, os.path.realpath(root)}, key=len, reverse=True)
+
+    def walk(v):
+        if isinstance(v, str):
+            for r in roots:
+                v = v.replace(r, "ROOT")
+            return v
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        return v
+
+    return walk(v)
+
+
 def main():
     for line in sys.stdin:
         req = json.loads(line)
@@ -330,7 +354,7 @@ def main():
             res = {"ok": OPS[op](req)}
         except Exception as e:
             res = {"error": str(e) or type(e).__name__, "type": type(e).__name__, "trace": traceback.format_exc()}
-        print(json.dumps(res), flush=True)
+        print(json.dumps(without_root(res, req.get("root"))), flush=True)
 
 
 if __name__ == "__main__":
