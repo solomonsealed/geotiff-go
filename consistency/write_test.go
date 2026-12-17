@@ -397,8 +397,9 @@ func TestOverviewsMatchGDAL(t *testing.T) {
 				img := f.Main()
 				spec := specFor(t, img, e)
 				spec.Overviews.Mode = cog.OverviewsIgnoreExisting
-				// The corpus was made on arm64; see TestAverageWithoutFusing.
-				spec.Overviews.FusedArithmetic = true
+				// The corpus was made on arm64, which fuses by default, and every
+				// processor has to match it; see TestAverageWithoutFusing.
+				spec.Overviews.FusedArithmetic = new(true)
 				var out cog.Buffer
 				if err := cog.Write(ctx, &out, spec, cog.NewImageSource(img)); err != nil {
 					t.Fatalf("writing: %v", err)
@@ -475,9 +476,10 @@ func overviewTolerance(e manifestEntry) (uint64, string) {
 	return 0, "must be identical"
 }
 
-// TestAverageWithoutFusing records how far the default arithmetic lands from the
-// corpus, which an arm64 build of GDAL made, where the compiler fuses multiply-adds.
-// Only 64-bit types differ at all.
+// TestAverageWithoutFusing records how far the arithmetic that rounds twice, the
+// default on processors other than arm64, lands from the corpus, which an arm64 build
+// of GDAL made, where the compiler fuses multiply-adds. Only 64-bit types differ at
+// all.
 func TestAverageWithoutFusing(t *testing.T) {
 	dir, m := corpus(t)
 	st := zarr.NewLocalStore(dir)
@@ -500,6 +502,7 @@ func TestAverageWithoutFusing(t *testing.T) {
 		img := f.Main()
 		spec := specFor(t, img, e)
 		spec.Overviews.Mode = cog.OverviewsIgnoreExisting
+		spec.Overviews.FusedArithmetic = new(false)
 		var out cog.Buffer
 		if err := cog.Write(ctx, &out, spec, cog.NewImageSource(img)); err != nil {
 			t.Fatal(err)
@@ -545,7 +548,7 @@ func TestAverageWithoutFusing(t *testing.T) {
 }
 
 // averageTolerance is the largest relative difference between GDAL's arm64 wheel and
-// the default arithmetic, by data type: only the types averaged in doubles and
+// the arithmetic without fusing, by data type: only the types averaged in doubles and
 // written back in 64 bits show it at all.
 var averageTolerance = map[string]float64{
 	"float64": 1e-15,

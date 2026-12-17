@@ -1,8 +1,10 @@
 package overview
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
+	"runtime"
 	"testing"
 )
 
@@ -244,5 +246,30 @@ func TestAllTypes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// FusedArithmetic's default follows the processor: fused on arm64, where GDAL's
+// corpus was made, and not elsewhere. A setting overrides it.
+func TestFusedArithmeticDefault(t *testing.T) {
+	p := Params{Method: Average, DataType: "float64", SrcWidth: 7, SrcHeight: 7, DstWidth: 3, DstHeight: 3}
+	src := make([]byte, 49*8)
+	for i := range 49 {
+		binary.LittleEndian.PutUint64(src[8*i:], math.Float64bits(1/float64(i+3)))
+	}
+	got := map[string][]byte{}
+	for name, fused := range map[string]*bool{"default": nil, "fused": new(true), "unfused": new(false)} {
+		p.FusedArithmetic = fused
+		got[name] = run(t, p, src, nil)
+	}
+	if bytes.Equal(got["fused"], got["unfused"]) {
+		t.Fatal("the source does not tell the two apart")
+	}
+	want := "unfused"
+	if runtime.GOARCH == "arm64" {
+		want = "fused"
+	}
+	if !bytes.Equal(got["default"], got[want]) {
+		t.Errorf("on %s the default is not %s", runtime.GOARCH, want)
 	}
 }

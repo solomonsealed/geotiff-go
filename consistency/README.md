@@ -109,19 +109,22 @@ Things GDAL does that no document says, and that this library now does too:
 ## Average in the last bits
 
 GDAL's arm64 wheels are built with fused multiply-adds, and Go's arithmetic is exact
-about what it rounds. The corpus comes from an arm64 wheel.
+about what it rounds. The corpus comes from an arm64 wheel. `Overviews.FusedArithmetic`
+chooses, and by default it follows the processor: fused on arm64 and not elsewhere.
 
-- With `Overviews.FusedArithmetic`, every built level is bit-identical to GDAL's. That
-  is what `TestOverviewsMatchGDAL` requires.
-- By default, multiply-adds round twice. All types up to 32 bits and `uint64` are still
+- Fused, every built level is bit-identical to GDAL's. `TestOverviewsMatchGDAL` sets
+  it, and requires that on every processor.
+- Not fused, multiply-adds round twice. All types up to 32 bits and `uint64` are still
   identical on the corpus. `float64` differs by up to 4 ULPs and `int64` by a relative
   4.4e-16. `TestAverageWithoutFusing` records those limits.
 - **x86-64 builds were not compared at this GDAL version.** An x86-64 wheel of GDAL
   3.9.3 matched neither mode exactly on `float64` and `int64`. Its differences may come
-  from the version as well as the processor.
+  from the version as well as the processor, so it is not known which mode is closer to
+  GDAL's x86-64 builds.
 
 Go's compiler also fuses across statements on arm64, unless a conversion stops it. The
-kernels convert every product, so they compute the same on every processor.
+kernels convert every product, so with a given setting they compute the same on every
+processor.
 
 ## Also checked
 

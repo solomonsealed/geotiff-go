@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 )
 
 // Method is a resampling method.
@@ -43,12 +44,17 @@ type Params struct {
 	NoData any
 	// IsMask says the band is a mask of 0s and 255s, which is its own mask.
 	IsMask bool
-	// FusedArithmetic computes the average kernel's multiply-adds as one operation
-	// with a single rounding. That reproduces GDAL's arm64 wheels bit for bit, because
-	// their compiler fuses them. The default rounds twice, and lands within 4 ULPs of
-	// those results; only float64, int64 and uint64 averages differ at all.
-	FusedArithmetic bool
+	// FusedArithmetic says whether the average kernel computes its multiply-adds as
+	// one operation with a single rounding. Fused reproduces GDAL's arm64 wheels bit
+	// for bit, because their compiler fuses them. Rounding twice lands within 4 ULPs
+	// of those results; only float64, int64 and uint64 averages differ at all. nil
+	// follows the processor: fused on arm64 and not elsewhere. GDAL's x86-64 builds
+	// were not compared.
+	FusedArithmetic *bool
 }
+
+// fusedByDefault is FusedArithmetic's default.
+const fusedByDefault = runtime.GOARCH == "arm64"
 
 // Step downsamples rows of a band of one level into rows of the next. It is safe
 // for concurrent use, so bands can run in parallel.
@@ -57,6 +63,7 @@ type Step struct {
 	size   int
 	rx, ry float64
 	chunkW int
+	fused  bool
 
 	hasNoData bool
 	nodata    float64
@@ -72,7 +79,10 @@ func New(p Params) (*Step, error) {
 	if p.Bands <= 0 {
 		p.Bands = 1
 	}
-	s := &Step{p: p}
+	s := &Step{p: p, fused: fusedByDefault}
+	if p.FusedArithmetic != nil {
+		s.fused = *p.FusedArithmetic
+	}
 	switch p.Method {
 	case Nearest, Average, Mode:
 	default:

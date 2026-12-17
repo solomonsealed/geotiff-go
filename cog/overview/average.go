@@ -241,7 +241,7 @@ func addMul(fused bool, acc, a, b float64) float64 {
 // averageKernel is GDALResampleChunk_AverageOrRMS_T.
 func averageKernel[T number](s *Step, a args, src []T, mask []byte, out []T, fast func(out, row []T, stride, n int), mulFactor bool) {
 	srcW, dstW := s.p.SrcWidth, s.p.DstWidth
-	fused := s.p.FusedArithmetic
+	fused := s.fused
 	var noData, replacement T
 	if s.hasNoData {
 		noData = noDataIn[T](s.nodata)

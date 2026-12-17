@@ -156,9 +156,11 @@ type Overviews struct {
 	// TempSegment is how much a temporary object holds; the default is 2 MiB. Each
 	// level holds up to this much in memory.
 	TempSegment int
-	// FusedArithmetic reproduces GDAL's arm64 wheels in the last bits of float64, int64
-	// and uint64 averages; see overview.Params.
-	FusedArithmetic bool
+	// FusedArithmetic says whether float64, int64 and uint64 averages fuse their
+	// multiply-adds, which decides their last bits; see overview.Params. nil follows
+	// the processor: fused on arm64, which reproduces GDAL's arm64 wheels bit for
+	// bit, and not elsewhere.
+	FusedArithmetic *bool
 }
 
 // BandInfo is what a band's metadata holds.
