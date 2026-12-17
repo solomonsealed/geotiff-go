@@ -165,6 +165,15 @@ its `Read` returns `ErrUnsupported`.
 Byte-identical output needs a codec Go can match, so Deflate, ZSTD and LZMA tiles
 differ from GDAL's in their bytes, and decode to the same values.
 
+## Testing
+
+`./scripts/check` runs CI's Ubuntu checks from any directory: gofmt,
+`go mod tidy -diff`, `go vet`, the `js/wasm` and `wasip1/wasm` builds, and the tests
+under the race detector, which replay the recorded GDAL answers. It needs no network or
+Python and changes no files. The live comparison with GDAL is described in
+[consistency](consistency/README.md). `examples/worker` is a module of its own, which
+CI's `worker` job checks.
+
 ## Licence
 
 MIT, copyright Lucas Bradley. The LZW and PackBits encoders and the floating-point

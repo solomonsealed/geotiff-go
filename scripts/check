@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Usage: ./scripts/check
+#
+# Runs the root module's offline checks, as the Ubuntu verify job in CI does: gofmt,
+# go mod tidy -diff, go vet, the js/wasm and wasip1 builds, and the tests under the
+# race detector, which replay the recorded GDAL answers. It works from any directory,
+# ignores go.work and changes no files. examples/worker is a module of its own, checked
+# by the worker job.
+set -euo pipefail
+
+if (($#)); then
+  echo 'usage: ./scripts/check' >&2
+  exit 2
+fi
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+export GOWORK=off
+# The live comparisons with GDAL and the network test run only when these are set.
+unset GEOTIFF_PYTHON GEOTIFF_GDAL_PYTHON GEOTIFF_LIVE
+
+unformatted=$(gofmt -l .)
+if [[ -n "$unformatted" ]]; then
+  printf 'Run gofmt on these files\n%s\n' "$unformatted" >&2
+  exit 1
+fi
+
+go mod tidy -diff
+go vet ./...
+GOOS=js GOARCH=wasm go build ./...
+GOOS=wasip1 GOARCH=wasm go build ./...
+go test -race -timeout 30m ./...
