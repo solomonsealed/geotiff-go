@@ -818,6 +818,14 @@ def gen_edge(c):
         write("edge_lzw_old_codes.tif", bytes(hdr), note="old-style LZW")
 
     # What this reader doesn't do: valid files it refuses clearly.
+    #
+    # GDAL's LERC encoder leaves the last 4 bytes of its Lerc2 blob unwritten, and
+    # the blob's checksum covers them. They hold whatever was in memory, so the two
+    # LERC files can differ from one run to the next: unsupported_lerc.tif in
+    # those 4 bytes and the checksum, and unsupported_lerc_deflate.tif after
+    # compression, in its size too. GDAL reads the same pixels from every copy, and
+    # geotiff-go refuses LERC. A request names a file by its hash, though, so a
+    # changed copy changes the keys of its recordings.
     for comp in ("JPEG", "LERC", "LERC_DEFLATE", "CCITTFAX4"):
         out = c.add("unsupported_%s.tif" % comp.lower(), "unsupported", compress=comp)
         kw = {"NBITS": 1} if comp.startswith("CCITT") else {}

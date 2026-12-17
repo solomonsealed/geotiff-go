@@ -139,6 +139,12 @@ type Overviews struct {
 	// Count limits how many overviews are built; 0 builds them until the
 	// smallest fits in one tile.
 	Count int
+	// Complete builds the levels below the smallest one the source supplies,
+	// from that level, until the smallest fits in one tile or Count are built.
+	// GDAL's COG driver writes supplied levels as they are, and so does Write
+	// without Complete. It applies where the source's levels are used and it
+	// has some.
+	Complete bool
 	// Temp holds the encoded overview tiles while they wait for their place in
 	// the file, about a third of the output's size. The default is memory. Writes
 	// can share a store, and a prefix in it: each names its objects apart.
@@ -232,7 +238,8 @@ type Spec struct {
 	// default, 0, reads a whole row of tiles at once, which suits most sources. Set
 	// it for an image too wide for a row of tiles to fit in memory; it costs more
 	// reads. It limits the reads and not what building overviews holds: at least
-	// 64 rows of full resolution, and a row of tiles of each level it builds.
+	// 64 rows of the level they are built from, and a row of tiles of each level
+	// it builds.
 	ReadTiles int
 
 	overviewLevels int // set by Write, for the metadata

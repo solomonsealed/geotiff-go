@@ -47,13 +47,16 @@ consistency: GeoKeys identical for 15446 EPSG codes
 ```
 
 Without `GEOTIFF_PYTHON` the same tests replay `testdata/recordings.jsonl.gz`, keyed by
-a hash of each request, so they need neither Python nor GDAL. A validator's answer about
-a Go-written file is keyed by the file's hash. If a Go compressor's output changes, for
-example on another processor, that answer isn't recorded and the check is left out, and
-the other comparisons of that file still run. `testdata/summary.txt` holds the lines the
-recorded run ended with. On arm64 macOS, where the recordings were made, a replay of
-every test that ends with other lines fails; elsewhere it prints both. After changing
-the corpus or the oracle, regenerate and re-record:
+a hash of each request, so they need neither Python nor GDAL. The temporary directory
+that holds the files is left out of the key, and the oracle's answers call it `ROOT`
+where GDAL's errors quote a path, so recording the same corpus twice gives the same
+file. A validator's answer about a Go-written file is keyed by the file's hash. If a Go
+compressor's output changes, for example on another processor, that answer isn't
+recorded and the check is left out, and the other comparisons of that file still run.
+`testdata/summary.txt` holds the lines the recorded run ended with. On arm64 macOS,
+where the recordings were made, a replay of every test that ends with other lines
+fails; elsewhere it prints both. After changing the corpus or the oracle, regenerate
+and re-record:
 
 ```sh
 .venv/bin/python consistency/gencorpus.py

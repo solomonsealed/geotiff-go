@@ -14,17 +14,19 @@ import (
 // depend on it; a smaller step holds fewer source rows.
 const buildStepRows = 32
 
-// builder is the first pass of a write that builds its overviews. It reads full
-// resolution once and sends rows down the levels, each built from the one above as
-// GDAL does. Each level holds only the few source rows it still needs and the row of
-// tiles it is filling, and encoded tiles go to a temporary store until the second
-// pass copies them out, in file order.
+// builder is the first pass of a write that builds its overviews. It reads the level
+// they are built from once, full resolution or the smallest supplied level, and sends
+// rows down the levels, each built from the one above as GDAL does. Each level holds
+// only the few source rows it still needs and the row of tiles it is filling, and
+// encoded tiles go to a temporary store until the second pass copies them out, in
+// file order.
 type builder struct {
 	w      *writer
 	temp   zarr.WritableStore
 	prefix string
 	seg    int
-	levels []*buildLevel // [0] builds level 1
+	from   int           // the level read; the levels after it are built
+	levels []*buildLevel // [0] builds level from+1
 	alpha  int           // the band that masks the others, or -1
 }
 
@@ -181,9 +183,9 @@ func (t *tempStream) read(ctx context.Context, n int) ([]byte, error) {
 	}
 }
 
-func newBuilder(w *writer) (*builder, error) {
+func newBuilder(w *writer, from int) (*builder, error) {
 	s := w.spec
-	b := &builder{w: w, temp: s.Overviews.Temp, prefix: s.Overviews.TempPrefix, seg: s.Overviews.TempSegment}
+	b := &builder{w: w, temp: s.Overviews.Temp, prefix: s.Overviews.TempPrefix, seg: s.Overviews.TempSegment, from: from}
 	if b.temp == nil {
 		b.temp = zarr.NewMemoryStore()
 	}
@@ -195,9 +197,9 @@ func newBuilder(w *writer) (*builder, error) {
 	}
 	// This write's objects have a name of their own, so writes can share a store.
 	name := rand.Text()
-	srcW, srcH := s.Width, s.Height
+	srcW, srcH := w.plan.levels[from].image.width, w.plan.levels[from].image.height
 	planar := w.plan.levels[0].image.planar
-	for i := 1; i < len(w.plan.levels); i++ {
+	for i := from + 1; i < len(w.plan.levels); i++ {
 		l := w.plan.levels[i]
 		params := overview.Params{
 			Method:    s.Overviews.Resampling,
@@ -287,36 +289,38 @@ func (b *builder) runBands(ctx context.Context, bands []int) error {
 	}
 	// One read holds about as much as the second pass's reads will. The levels take
 	// whole rows, so rows that hold more than that are read a few columns at a time.
-	rowsPerRead, colsPerRead := s.BlockSize, s.Width
+	src := w.plan.levels[b.from].image
+	width, height := src.width, src.height
+	rowsPerRead, colsPerRead := src.tileH, width
 	if s.ReadTiles > 0 {
-		pixels := s.ReadTiles * s.BlockSize * s.BlockSize
-		rowsPerRead = max(2*buildStepRows, min(rowsPerRead, pixels/s.Width))
+		pixels := s.ReadTiles * src.tileW * src.tileH
+		rowsPerRead = max(2*buildStepRows, min(rowsPerRead, pixels/width))
 		colsPerRead = pixels / rowsPerRead
 	}
 	band := -1
 	if len(bands) == 1 && s.Bands > 1 {
 		band = bands[0]
 	}
-	for y := 0; y < s.Height; y += rowsPerRead {
+	for y := 0; y < height; y += rowsPerRead {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		h := min(rowsPerRead, s.Height-y)
-		data, err := readRows(s.Width, y, h, colsPerRead, size, func(win geotiff.Window) ([]byte, error) {
-			return w.readPixels(0, band, win)
+		h := min(rowsPerRead, height-y)
+		data, err := readRows(width, y, h, colsPerRead, size, func(win geotiff.Window) ([]byte, error) {
+			return w.readPixels(b.from, band, win)
 		})
 		if err != nil {
 			return err
 		}
 		planes := make([][]byte, len(bands))
-		plane := h * s.Width * size
+		plane := h * width * size
 		for i := range bands {
 			planes[i] = data[i*plane : (i+1)*plane]
 		}
 		var mask []byte
-		if w.plan.levels[1].mask != nil {
-			mask, err = readRows(s.Width, y, h, colsPerRead, 1, func(win geotiff.Window) ([]byte, error) {
-				return w.readMask(0, win)
+		if w.plan.levels[b.from+1].mask != nil {
+			mask, err = readRows(width, y, h, colsPerRead, 1, func(win geotiff.Window) ([]byte, error) {
+				return w.readMask(b.from, win)
 			})
 			if err != nil {
 				return err
@@ -328,11 +332,11 @@ func (b *builder) runBands(ctx context.Context, bands []int) error {
 			n := min(feedRows, h-r)
 			part := make([][]byte, len(planes))
 			for i, plane := range planes {
-				part[i] = plane[r*s.Width*size : (r+n)*s.Width*size]
+				part[i] = plane[r*width*size : (r+n)*width*size]
 			}
 			var partMask []byte
 			if mask != nil {
-				partMask = mask[r*s.Width : (r+n)*s.Width]
+				partMask = mask[r*width : (r+n)*width]
 			}
 			if err := b.feed(ctx, 0, bands, n, part, partMask); err != nil {
 				return err
@@ -557,7 +561,7 @@ func (b *builder) encodeRow(ctx context.Context, lvl *buildLevel, bands []int, d
 // copyBuilt is the second pass for one overview level: it copies the encoded tiles
 // out of the temporary store with their leaders and trailers.
 func (w *writer) copyBuilt(level int) error {
-	lvl := w.builder.levels[level-1]
+	lvl := w.builder.levels[level-w.builder.from-1]
 	img := lvl.img
 	for k, st := range lvl.stream {
 		for y := range img.down {

@@ -110,12 +110,17 @@ exceptions, so that nothing silently differs from GDAL:
 - **BigTIFF follows the worst-case size**, with every tile uncompressed. GDAL's default
   doesn't choose BigTIFF for compressed output.
 
+Supplied overviews are written as they are, as GDAL writes them, even when the smallest
+is wider than a tile. `Overviews.Complete` builds the levels below it from that level,
+until the smallest fits in one tile.
+
 ### Memory
 
 Write reserves the header region, writes tiles in file order holding one row of tiles
 at a time, then patches the header. If it must build overviews, it reads full
 resolution once to build them into a temporary store (`Overviews.Temp`, memory by
-default) and again to write it. Supplied overviews cost neither.
+default) and again to write it. Supplied overviews cost neither. Levels that
+`Overviews.Complete` adds cost a second read of the smallest supplied level.
 
 Measured with `internal/memcheck` in WebAssembly under Node, with a 64 MiB Go memory
 limit, one tile encoded at a time and a stand-in for an R2 multipart upload. This is

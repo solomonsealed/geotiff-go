@@ -17,7 +17,8 @@ import (
 // overview first, and holds one row of tiles at a time. If src supplies no overview
 // levels and they are needed, it builds them with Spec.Overviews.Resampling: that
 // reads full resolution twice, and keeps the encoded overviews in Spec.Overviews.Temp
-// until their place in the file.
+// until their place in the file. With Spec.Overviews.Complete, it builds the levels
+// below the smallest one src supplies in the same way, reading that level twice.
 func Write(ctx context.Context, out Output, spec Spec, src Source) error {
 	s := spec
 	if err := s.normalize(); err != nil {
@@ -28,7 +29,7 @@ func Write(ctx context.Context, out Output, spec Spec, src Source) error {
 			return specError("Spec.Mask is set and the source is no MaskSource")
 		}
 	}
-	levels, build, err := overviewSizes(&s, src)
+	levels, built, err := overviewSizes(&s, src)
 	if err != nil {
 		return err
 	}
@@ -43,8 +44,8 @@ func Write(ctx context.Context, out Output, spec Spec, src Source) error {
 		w.concurrency = runtime.GOMAXPROCS(0)
 	}
 
-	if build {
-		b, err := newBuilder(w)
+	if built > 0 {
+		b, err := newBuilder(w, len(levels)-built)
 		if err != nil {
 			return err
 		}
@@ -90,7 +91,7 @@ func (w *writer) writeAll() error {
 	w.pos = p.size
 	for i := len(p.levels) - 1; i >= 0; i-- {
 		var err error
-		if i > 0 && w.builder != nil {
+		if w.builder != nil && i > w.builder.from {
 			err = w.copyBuilt(i)
 		} else {
 			err = w.writeLevel(i)

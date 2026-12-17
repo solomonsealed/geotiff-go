@@ -679,6 +679,130 @@ func TestSuppliedOverviews(t *testing.T) {
 	}
 }
 
+// shortPyramid supplies the first levels of an image's overviews, as a source with
+// a short pyramid does, and counts the pixels read of each level.
+type shortPyramid struct {
+	*ImageSource
+	levels int
+	mu     sync.Mutex
+	pixels map[int]int
+}
+
+func (s *shortPyramid) Levels() []Size { return s.ImageSource.Levels()[:s.levels] }
+
+func (s *shortPyramid) count(level int, w geotiff.Window) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pixels[level] += w.Width * w.Height
+}
+
+func (s *shortPyramid) Read(ctx context.Context, level int, w geotiff.Window) (*zarr.NDArray, error) {
+	s.count(level, w)
+	return s.ImageSource.Read(ctx, level, w)
+}
+
+func (s *shortPyramid) ReadBand(ctx context.Context, level, band int, w geotiff.Window) (*zarr.NDArray, error) {
+	if band == 0 {
+		s.count(level, w)
+	}
+	return s.ImageSource.ReadBand(ctx, level, band, w)
+}
+
+// Complete builds the levels below the smallest supplied one from that level. Given
+// the first levels of a file whose overviews were all built, it writes that file
+// again, and it reads full resolution only to write it.
+func TestCompleteOverviews(t *testing.T) {
+	for _, s := range []Spec{
+		{Width: 500, Height: 300, Bands: 1, DataType: "uint8", BlockSize: 64,
+			Overviews: Overviews{Resampling: Average}},
+		{Width: 500, Height: 300, Bands: 3, DataType: "uint16", BlockSize: 64,
+			Mask: true, Overviews: Overviews{Resampling: Average}},
+		{Width: 500, Height: 300, Bands: 3, DataType: "int16", BlockSize: 64, Interleave: Band,
+			Overviews: Overviews{Resampling: Nearest}},
+		// Overview tiles are 128 pixels here, and the reads are of 2 tiles.
+		{Width: 500, Height: 300, Bands: 2, DataType: "float32", BlockSize: 32, ReadTiles: 2,
+			NoData: math.NaN(), Overviews: Overviews{Resampling: Mode}},
+	} {
+		all := s
+		all.Overviews.Mode = OverviewsIgnoreExisting
+		want := write(t, all, newRamp(t, s.Width, s.Height, s.Bands, s.DataType))
+		f, _ := open(t, want)
+		ovs := f.Main().Overviews()
+		if last := ovs[len(ovs)-1]; last.Width() > s.BlockSize || last.Height() > s.BlockSize {
+			t.Fatalf("the smallest built overview is %d x %d", last.Width(), last.Height())
+		}
+		name := fmt.Sprintf("%d bands of %s", s.Bands, s.DataType)
+		for supplied := 1; supplied < len(ovs); supplied++ {
+			src := &shortPyramid{ImageSource: NewImageSource(f.Main()), levels: supplied, pixels: map[int]int{}}
+			s.Overviews.Complete = true
+			if got := write(t, s, src); !bytes.Equal(got, want) {
+				t.Errorf("%s, %d levels supplied: the file differs from the one with every level built", name, supplied)
+			}
+			for level, img := range append([]*geotiff.Image{f.Main()}, ovs...) {
+				var reads int
+				switch {
+				case level == 0:
+					reads = 1
+				case level == supplied:
+					reads = 2 // to build the levels below it, and to write it
+				case level < supplied:
+					reads = 1
+				}
+				if got := src.pixels[level]; got != reads*img.Width()*img.Height() {
+					t.Errorf("%s, %d levels supplied: level %d read %d pixels, wanted %d times its %d", name, supplied, level, got, reads, img.Width()*img.Height())
+				}
+			}
+		}
+	}
+}
+
+// Complete needs Resampling only when there is a level to build, and builds as many
+// as Count says.
+func TestCompleteOverviewsOptions(t *testing.T) {
+	ctx := context.Background()
+	src := newRamp(t, 1000, 700, 1, "uint8")
+	src.levels = []Size{{500, 350}}
+	s := Spec{Width: 1000, Height: 700, Bands: 1, DataType: "uint8", BlockSize: 128, Overviews: Overviews{Complete: true}}
+	if err := Write(ctx, &Buffer{}, s, src); !errors.Is(err, ErrSpec) {
+		t.Errorf("no resampling: %v", err)
+	}
+	sizes := func(s Spec) []Size {
+		f, _ := open(t, write(t, s, src))
+		var out []Size
+		for _, ov := range f.Main().Overviews() {
+			out = append(out, Size{ov.Width(), ov.Height()})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		mode   OverviewMode
+		count  int
+		levels []Size
+		want   []Size
+	}{
+		{OverviewsAuto, 0, []Size{{500, 350}}, []Size{{500, 350}, {250, 175}, {125, 87}}},
+		{OverviewsAuto, 1, []Size{{500, 350}}, []Size{{500, 350}, {250, 175}}},
+		{OverviewsForceExisting, 0, []Size{{500, 350}}, []Size{{500, 350}, {250, 175}, {125, 87}}},
+		{OverviewsForceExisting, 0, nil, nil},
+		{OverviewsNone, 0, []Size{{500, 350}}, nil},
+		// The smallest supplied level fits in a tile: nothing is built.
+		{OverviewsAuto, 0, []Size{{500, 350}, {120, 80}}, []Size{{500, 350}, {120, 80}}},
+	} {
+		src.levels = c.levels
+		s := Spec{Width: 1000, Height: 700, Bands: 1, DataType: "uint8", BlockSize: 128,
+			Overviews: Overviews{Mode: c.mode, Count: c.count, Complete: true, Resampling: Average}}
+		if got := sizes(s); !slices.Equal(got, c.want) {
+			t.Errorf("%s, count %d, supplied %v: overviews %v, wanted %v", c.mode, c.count, c.levels, got, c.want)
+		}
+	}
+	// Without resampling, when nothing is built.
+	src.levels = []Size{{500, 350}, {120, 80}}
+	s.Overviews.Resampling = ""
+	if err := Write(ctx, &Buffer{}, s, src); err != nil {
+		t.Errorf("nothing to build: %v", err)
+	}
+}
+
 // Reads of every type and codec come back as they went in, in both interleaves.
 func TestRoundTripAllTypes(t *testing.T) {
 	ctx := context.Background()
