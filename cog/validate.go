@@ -11,10 +11,14 @@ package cog
 // script reject the same files with the same words.
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
+	"slices"
 	"strings"
 
 	geotiff "github.com/solomonsealed/geotiff-go"
@@ -24,12 +28,15 @@ import (
 // ValidateOptions configures Validate.
 type ValidateOptions struct {
 	// Full checks each tile's leader and trailer and the order of the tiles, the
-	// script's --full-check. It reads every leader and trailer, in ranged requests.
+	// script's --full-check. It reads every leader and trailer in ranged
+	// requests, one for each run of them that touch: in GDAL's layout a tile's
+	// trailer and the leader after it, so about one request a tile.
 	Full bool
 	// CheckTiled reports a large untiled file as an error. The script's default,
 	// and this one's unless SkipTiled is set.
 	SkipTiled bool
-	// Open passes options to geotiff.Open.
+	// Open passes options to geotiff.Open. Its Concurrency also limits the
+	// requests the full check has in flight.
 	Open *geotiff.Options
 }
 
@@ -202,23 +209,37 @@ func validateFile(ctx context.Context, st zarr.Store, f *geotiff.File, opts *Val
 	}
 
 	if opts.Full && (orderMajor || leader || trailer || maskInterleaved) {
-		c := fullChecker{ctx: ctx, st: st, key: f.Key(), r: r, orderMajor: orderMajor, leader: leader, trailer: trailer}
-		if err := c.band("Main resolution image", main, maskInterleaved); err != nil {
-			return nil, err
-		}
-		if main.Mask() != nil && !sidecar(".msk") {
-			if err := c.band("Mask band of main resolution image", main.Mask(), false); err != nil {
-				return nil, err
+		// A mask is checked as a band of its own unless it is in a sidecar. The
+		// script asks for each image with a mask; this asks once.
+		checked, external := false, false
+		internalMask := func(img *geotiff.Image) bool {
+			if img.Mask() == nil {
+				return false
 			}
+			if !checked {
+				checked, external = true, sidecar(".msk")
+			}
+			return !external
+		}
+		bands := []fullBand{{"Main resolution image", main, maskInterleaved}}
+		if internalMask(main) {
+			bands = append(bands, fullBand{"Mask band of main resolution image", main.Mask(), false})
 		}
 		for i, ov := range ovs {
-			if err := c.band(fmt.Sprintf("Overview %d", i), ov, maskInterleaved); err != nil {
-				return nil, err
+			bands = append(bands, fullBand{fmt.Sprintf("Overview %d", i), ov, maskInterleaved})
+			if internalMask(ov) {
+				bands = append(bands, fullBand{fmt.Sprintf("Mask band of overview %d", i), ov.Mask(), false})
 			}
-			if ov.Mask() != nil && !sidecar(".msk") {
-				if err := c.band(fmt.Sprintf("Mask band of overview %d", i), ov.Mask(), false); err != nil {
-					return nil, err
-				}
+		}
+		concurrency := runtime.GOMAXPROCS(0)
+		if opts.Open != nil && opts.Open.Concurrency > 0 {
+			concurrency = opts.Open.Concurrency
+		}
+		c := fullChecker{ctx: ctx, st: st, key: f.Key(), r: r, orderMajor: orderMajor, leader: leader, trailer: trailer}
+		c.prefetch(bands, concurrency)
+		for _, b := range bands {
+			if err := c.band(b.name, b.img, b.maskInterleaved); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -242,14 +263,106 @@ func firstBlockOffset(ctx context.Context, img *geotiff.Image) (int64, error) {
 	return 0, nil
 }
 
-// fullChecker is the script's full_check_band. It fetches a run of leaders and
-// trailers in one ranged request where it can.
+// fullBand is one call of the script's full_check_band.
+type fullBand struct {
+	name            string
+	img             *geotiff.Image
+	maskInterleaved bool
+}
+
+// fullChecker is the script's full_check_band. It reads the leaders and trailers
+// it checks from what prefetch fetched.
 type fullChecker struct {
 	ctx                         context.Context
 	st                          zarr.Store
 	key                         string
 	r                           *Report
 	orderMajor, leader, trailer bool
+	// runs holds what prefetch fetched, by offset. A run it didn't fetch has
+	// no data.
+	runs []fetched
+}
+
+type fetched struct {
+	off  int64
+	data []byte
+}
+
+// prefetch fetches every leader and trailer that checking the bands will read.
+// Ranges that touch or overlap share a request: in GDAL's layout a block's
+// trailer runs into the leader of the next block, or of its mask's block. Up to
+// concurrency requests are in flight. A run whose request fails stops the
+// fetching and is left out, and so is anything after a block that can't be
+// found: the check then reads those ranges one by one, as the script does, and
+// returns the same error.
+func (c *fullChecker) prefetch(bands []fullBand, concurrency int) {
+	type span struct{ off, end int64 }
+	var spans []span
+plan:
+	for _, b := range bands {
+		across, down := b.img.Blocks()
+		for y := range down {
+			for x := range across {
+				off, count, err := b.img.BlockInfo(c.ctx, x, y, 0)
+				if err != nil {
+					break plan
+				}
+				if off <= 0 {
+					continue
+				}
+				// A range that would start before the file, or whose end
+				// overflows, is left for the check to read.
+				if c.leader && off >= 4 {
+					spans = append(spans, span{off - 4, off})
+				}
+				if c.trailer && count >= 4 && count <= math.MaxInt64-4-off {
+					spans = append(spans, span{off + count - 4, off + count + 4})
+				}
+			}
+		}
+	}
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.off, b.off) })
+	runs := spans[:0]
+	for _, s := range spans {
+		if n := len(runs); n > 0 && s.off <= runs[n-1].end {
+			runs[n-1].end = max(runs[n-1].end, s.end)
+		} else {
+			runs = append(runs, s)
+		}
+	}
+	c.runs = make([]fetched, len(runs))
+	for i, s := range runs {
+		c.runs[i].off = s.off
+	}
+	parallel(c.ctx, len(runs), concurrency, func(i int) error {
+		s := runs[i]
+		data, ok, err := c.st.Get(c.ctx, c.key, zarr.ByteRange{Offset: s.off, Length: s.end - s.off})
+		if err != nil || !ok {
+			return errStopPrefetch
+		}
+		c.runs[i].data = data
+		return nil
+	})
+}
+
+// errStopPrefetch stops prefetch's requests. The check reports what went wrong.
+var errStopPrefetch = errors.New("cog: a prefetched range is missing")
+
+// get returns n bytes at off, from a prefetched run that holds them all, or else
+// from the store.
+func (c *fullChecker) get(off, n int64) ([]byte, bool, error) {
+	// The run that can hold off is the last one to start at or before it.
+	i, found := slices.BinarySearchFunc(c.runs, off, func(r fetched, off int64) int { return cmp.Compare(r.off, off) })
+	if !found {
+		i--
+	}
+	if i >= 0 {
+		r := c.runs[i]
+		if at := off - r.off; at+n <= int64(len(r.data)) {
+			return r.data[at : at+n], true, nil
+		}
+	}
+	return c.st.Get(c.ctx, c.key, zarr.ByteRange{Offset: off, Length: n})
 }
 
 func (c *fullChecker) band(name string, img *geotiff.Image, maskInterleaved bool) error {
@@ -278,7 +391,7 @@ func (c *fullChecker) band(name string, img *geotiff.Image, maskInterleaved bool
 					c.r.Errors = append(c.r.Errors, fmt.Sprintf("%s: offset of block (%d, %d) is smaller than previous block", name, x, y))
 				}
 				if c.leader {
-					b, ok, err := c.st.Get(c.ctx, c.key, zarr.ByteRange{Offset: off - 4, Length: 4})
+					b, ok, err := c.get(off-4, 4)
 					if err != nil {
 						return err
 					}
@@ -290,7 +403,7 @@ func (c *fullChecker) band(name string, img *geotiff.Image, maskInterleaved bool
 					}
 				}
 				if c.trailer && count >= 4 {
-					b, ok, err := c.st.Get(c.ctx, c.key, zarr.ByteRange{Offset: off + count - 4, Length: 8})
+					b, ok, err := c.get(off+count-4, 8)
 					if err != nil {
 						return err
 					}
