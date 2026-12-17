@@ -123,17 +123,23 @@ default) and again to write it. Supplied overviews cost neither. Levels that
 `Overviews.Complete` adds cost a second read of the smallest supplied level.
 
 Measured with `internal/memcheck` in WebAssembly under Node, with a 64 MiB Go memory
-limit, one tile encoded at a time and a stand-in for an R2 multipart upload. This is
-memory Go took from the host, which in a Worker counts against 128 MB; a Worker itself
-was not measured.
+limit, one tile encoded at a time and a stand-in for an R2 multipart upload. The
+table reports peak memory Go obtained from the host across three runs per setup,
+with Go 1.27.5 and Node 22.23.3 on linux/amd64.
 
 | Write | Peak |
 |---|---|
-| 1.34 GiB COG, NONE, supplied overviews, whole rows | 108 MiB |
-| The same with `ReadTiles: 8` | 66 MiB |
-| 12000 x 12000 `uint16`, Deflate, LZW or ZSTD, supplied, `ReadTiles: 8` | 61 to 75 MiB |
-| 12000 x 12000 `uint16`, Deflate, overviews built with average, temp store outside Go, `ReadTiles: 8` | 75 MiB |
-| 20000 x 8000 `float32`, Deflate, overviews built with average, temp store outside Go, `ReadTiles: 8` | 118 MiB |
+| 1.34 GiB COG, 23000 x 23000 `uint16`, NONE, supplied overviews, whole rows | 102 to 128 MiB |
+| The same with `ReadTiles: 8` | 68 to 72 MiB |
+| 12000 x 12000 `uint16`, Deflate, LZW or ZSTD, supplied, `ReadTiles: 8` | 61 to 77 MiB |
+| 12000 x 12000 `uint16`, Deflate, overviews built with average, temp store outside Go, `ReadTiles: 8` | 75 to 77 MiB |
+| 20000 x 8000 `float32`, Deflate, overviews built with average, temp store outside Go, `ReadTiles: 8` | 134 MiB |
+
+In local `workerd` with R2 as the temporary store, the 20000-wide case reached
+127 to 135 MiB of Wasm linear memory. A 14000-wide run under the same write
+settings used 105 MiB, leaving more room for the rest of the Worker. Start
+with the narrower size for this configuration. Cloudflare's 128 MB isolate
+budget includes both Wasm memory and the JavaScript heap. [Workers memory limits](https://developers.cloudflare.com/workers/platform/limits/#memory)
 
 Each level holds a row of its tiles while building, and the pass that feeds them
 holds at least 64 rows of full resolution, so wide images use the most: `ReadTiles`
