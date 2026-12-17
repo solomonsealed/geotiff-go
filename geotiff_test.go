@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"net/http"
@@ -291,7 +292,7 @@ func TestOpenRequests(t *testing.T) {
 			}
 			serve(w, r)
 		}, 0, 2, size},
-		// The store reads the whole body for each request: zarr-go#51.
+		// The object fits within the prefix, so both responses end at EOF.
 		{"ignored Range", func(w http.ResponseWriter, r *http.Request) {
 			w.Write(data)
 		}, 0, 2, 2 * size},
@@ -337,6 +338,56 @@ func TestOpenRequests(t *testing.T) {
 				t.Errorf("%d requests %q and %d bytes, want %d requests and %d bytes", len(ranges), ranges, sent, tc.requests, tc.bytes)
 			}
 		})
+	}
+}
+
+type ignoredRangeTransport struct {
+	data     []byte
+	requests []string
+	read     int
+}
+
+func (t *ignoredRangeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.requests = append(t.requests, req.Header.Get("Range"))
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(&countedBody{Reader: bytes.NewReader(t.data), n: &t.read}),
+	}, nil
+}
+
+type countedBody struct {
+	io.Reader
+	n *int
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	*b.n += n
+	return n, err
+}
+
+func TestOpenStopsAtPrefixWhenHTTPRangeIsIgnored(t *testing.T) {
+	src := newMemSource(t, 256, 256, 1, "uint8")
+	data := writeCOG(t, cog.Spec{Width: 256, Height: 256, Bands: 1, BlockSize: 32,
+		DataType: "uint8", Compress: cog.None, Overviews: cog.Overviews{Mode: cog.OverviewsNone}}, src)
+	const prefix = 16 << 10
+	if len(data) <= prefix {
+		t.Fatalf("%d-byte fixture must be larger than the %d-byte prefix", len(data), prefix)
+	}
+	tr := &ignoredRangeTransport{data: data}
+	st, err := httpstore.New("https://example.invalid", &http.Client{Transport: tr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := geotiff.Open(t.Context(), st, "a.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Main().Width() != 256 {
+		t.Errorf("width = %d, want 256", f.Main().Width())
+	}
+	if !slices.Equal(tr.requests, []string{"bytes=0-16383"}) || tr.read != prefix {
+		t.Errorf("Open sent %v and read %d bytes from a %d-byte object", tr.requests, tr.read, len(data))
 	}
 }
 
