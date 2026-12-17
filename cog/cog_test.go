@@ -937,7 +937,9 @@ func TestFullValidationMessages(t *testing.T) {
 	}
 	// Refusing the merged reads, with concurrency 1, stops the prefetch at the
 	// first, and the check reads the leaders and trailers one by one, as before.
-	merged := func(r zarr.ByteRange) bool { return r.Offset >= quick.HeadersSize()-4 && r.Length != 4 && r.Length != 8 }
+	merged := func(r zarr.ByteRange) bool {
+		return r.Offset >= quick.HeadersSize()-4 && r.Length != 4 && r.Length != 8
+	}
 	for _, c := range []struct {
 		name        string
 		concurrency int
