@@ -39,6 +39,7 @@ skip.
 A run takes about two minutes, nearly all of it `TestEPSGTable`, and ends with:
 
 ```
+consistency: live, against oracle.py
 consistency: 1227 files, 1871 IFDs, 8719 block offsets and sizes, 1856 images and 5568 windows (20504264 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
 consistency: 1142 files validated by both validators, 223 messages identical
 consistency: 574 COGs written, 358 byte-identical to GDAL's, 216 value-identical, 574 passed both validators

@@ -95,10 +95,89 @@ jobs:
           echo "no Homebrew Python imports osgeo" >&2
           exit 1
         shell: bash
+      # What the comparison runs against, kept with its log.
       - run: |
-          GEOTIFF_PYTHON=.venv/bin/python \
-          go test ./consistency/ -timeout 30m -v 2>&1 | tail -40
+          {
+            echo "Runner: $(uname -m) macOS $(sw_vers -productVersion), image $ImageOS $ImageVersion"
+            echo "Commit: $GITHUB_SHA"
+            echo "Go: $(go env GOVERSION)"
+            echo "Python: $(.venv/bin/python -c 'import platform; print(platform.python_version())')"
+            echo '{"op": "versions"}' | .venv/bin/python consistency/oracle.py |
+              jq -r '.ok | "rasterio: \(.rasterio), with GDAL \(.gdal)", "rio-cogeo: \(.rio_cogeo)", "numpy: \(.numpy)"'
+            echo "Validator: GDAL $("$GEOTIFF_GDAL_PYTHON" -c 'from osgeo import gdal; print(gdal.__version__)') from Homebrew"
+            echo "Corpus: testdata/corpus.zip, sha256 $(shasum -a 256 consistency/testdata/corpus.zip | cut -d' ' -f1)"
+          } | tee versions.txt
         shell: bash
+      # The whole log, as text and as go test -json, for the artifact below.
+      - id: compare
+        run: |
+          set -o pipefail
+          GEOTIFF_PYTHON=.venv/bin/python go test ./consistency/ -timeout 30m -json |
+            tee consistency.json | jq -Rj --unbuffered 'fromjson? | select(.Output) | .Output' | tee consistency.log
+        shell: bash
+      # The result on the run's page. TestMain prints its "live" line once every test
+      # has run, so without it the run was cut short and its counts are incomplete.
+      - if: always() && steps.compare.outcome != 'skipped'
+        run: |
+          result=incomplete
+          if grep -qxF 'consistency: live, against oracle.py' consistency.log; then
+            case $(jq -Rr 'fromjson? | select(.Test == null and (.Action == "pass" or .Action == "fail")) | .Action' consistency.json) in
+              pass) result=passed ;;
+              fail) result=failed ;;
+            esac
+          fi
+          # A case is a test without subtests.
+          cases=$(jq -nRr '
+            [inputs | fromjson? | select(.Test and (.Action == "pass" or .Action == "fail" or .Action == "skip"))] as $r
+            | (reduce ($r[].Test | split("/") as $p | range(1; $p | length) as $i | $p[:$i] | join("/")) as $k ({}; .[$k] = true)) as $parent
+            | [$r[] | select($parent[.Test] | not) | .Action] as $a
+            | "\($a | map(select(. == "pass")) | length) passed, \($a | map(select(. == "fail")) | length) failed, \($a | map(select(. == "skip")) | length) skipped"
+          ' consistency.json)
+          first=$(jq -nRr 'first(inputs | fromjson? | select(.Test and .Action == "fail") | .Test) // empty' consistency.json)
+          {
+            echo "### Live comparison with GDAL: $result"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            sed 's/^\([^:]*\): \(.*\)$/| \1 | \2 |/' versions.txt
+            echo
+            echo "Cases: $cases"
+            if [ "$result" != incomplete ]; then
+              echo '```'
+              sed -n '/^consistency: live, against oracle.py$/,$p' consistency.log | grep '^consistency: '
+              echo '```'
+              echo "The recorded run, on $(head -1 consistency/testdata/summary.txt), ended with:"
+              echo '```'
+              tail -n +2 consistency/testdata/summary.txt
+              echo '```'
+            fi
+            if [ -n "$first" ]; then
+              echo "First failure, \`$first\`:"
+              echo '```'
+              jq -Rj --arg t "$first" 'fromjson? | select(.Test == $t and .Output) | .Output' consistency.json | sed -n '/^=== /!p' | sed -n '1,50p'
+              echo '```'
+            fi
+            if [ "$result" = incomplete ]; then
+              echo "Where the run stopped:"
+              echo '```'
+              if grep -q '^panic: ' consistency.log; then
+                sed -n '/^panic: /,$p' consistency.log | sed -n '1,40p'
+              else
+                tail -n 40 consistency.log
+              fi
+              echo '```'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$result" != incomplete ]
+        shell: bash
+      - if: always() && steps.compare.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gdal-consistency
+          path: |
+            versions.txt
+            consistency.log
+            consistency.json
 
   worker:
     # The Worker example is a module of its own, which the root's commands skip. Its
