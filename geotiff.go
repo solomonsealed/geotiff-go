@@ -166,8 +166,9 @@ type segment struct {
 // stores do, or return the bytes there are. Any other error from the store is
 // returned.
 //
-// As in GDAL, only the first IFD has to be valid. A later IFD that is broken or
-// repeats an earlier one ends the chain, and Warnings says so.
+// As in GDAL, only the first IFD has to be valid. A later IFD that is broken,
+// lies past the end of the file or repeats an earlier one ends the chain, and
+// Warnings says so. A read that fails is an error wherever it is.
 func Open(ctx context.Context, st zarr.Store, key string, opts *Options) (*File, error) {
 	f := &File{store: st, key: key, opts: opts.withDefaults()}
 	prefix, err := f.fetchUpTo(ctx, 0, int64(f.opts.PrefixSize), 8)
