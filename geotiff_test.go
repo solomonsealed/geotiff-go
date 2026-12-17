@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -171,22 +172,35 @@ func TestRangeRequests(t *testing.T) {
 	}
 }
 
+// sizeless is a store that refuses a range past the end without giving the size.
+type sizeless struct{ zarr.Store }
+
+func (s sizeless) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	data, ok, err := s.Store.Get(ctx, key, r)
+	if errors.Is(err, zarr.ErrOutOfRange) {
+		err = &zarr.RangeError{Range: r, Size: -1}
+	}
+	return data, ok, err
+}
+
 // A file smaller than the prefix must open on stores that refuse a range past the
-// end, as LocalStore and MemoryStore do.
+// end, as LocalStore and MemoryStore do, also when they don't know the size.
 func TestSmallFile(t *testing.T) {
 	ctx := context.Background()
 	src := newMemSource(t, 16, 16, 1, "uint8")
 	data := writeCOG(t, cog.Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16, Compress: cog.None}, src)
-	f, err := geotiff.Open(ctx, memStore(t, "a.tif", data), "a.tif", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nd, err := f.Main().Read(ctx, geotiff.Window{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(nd.Data, src.data) {
-		t.Error("wrong pixels")
+	for _, st := range []zarr.Store{memStore(t, "a.tif", data), sizeless{memStore(t, "a.tif", data)}} {
+		f, err := geotiff.Open(ctx, st, "a.tif", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nd, err := f.Main().Read(ctx, geotiff.Window{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(nd.Data, src.data) {
+			t.Error("wrong pixels")
+		}
 	}
 }
 
@@ -232,6 +246,129 @@ func TestHTTPStore(t *testing.T) {
 
 	if _, err := geotiff.Open(ctx, st, "missing", nil); err == nil {
 		t.Error("no error for a missing object")
+	}
+}
+
+// countingWriter counts the bytes of a response body.
+type countingWriter struct {
+	http.ResponseWriter
+	n *int
+}
+
+func (w countingWriter) Write(b []byte) (int, error) {
+	*w.n += len(b)
+	return w.ResponseWriter.Write(b)
+}
+
+// Open reads again after a range that ran past the end of the file, once and to
+// the end, and after any other error not at all.
+func TestOpenRequests(t *testing.T) {
+	ctx := context.Background()
+	src := newMemSource(t, 16, 16, 1, "uint8")
+	data := writeCOG(t, cog.Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16, Compress: cog.None}, src)
+	size := len(data)
+	if size >= 16<<10 {
+		t.Fatalf("a %d-byte file fits the prefix", size)
+	}
+	serve := func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "a.tif", time.Time{}, bytes.NewReader(data))
+	}
+	for _, tc := range []struct {
+		name     string
+		handler  http.HandlerFunc
+		status   int // of the error, or 0 for none
+		requests int
+		bytes    int
+	}{
+		// ServeContent shortens a range past the end to the bytes there are.
+		{"short 206", serve, 0, 2, 2 * size},
+		{"416", func(w http.ResponseWriter, r *http.Request) {
+			var first, last int
+			if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &first, &last); err == nil && last >= size {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			serve(w, r)
+		}, 0, 2, size},
+		// The store reads the whole body for each request: zarr-go#51.
+		{"ignored Range", func(w http.ResponseWriter, r *http.Request) {
+			w.Write(data)
+		}, 0, 2, 2 * size},
+		{"403", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}, http.StatusForbidden, 1, 0},
+		{"206 for other bytes", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 100-199/%d", size))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(data[100:200])
+		}, -1, 1, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var ranges []string
+			sent := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				ranges = append(ranges, r.Header.Get("Range"))
+				tc.handler(countingWriter{w, &sent}, r)
+			}))
+			defer srv.Close()
+			st, err := httpstore.New(srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := geotiff.Open(ctx, st, "a.tif", nil)
+			var he *httpstore.HTTPError
+			switch {
+			case tc.status == 0 && err != nil:
+				t.Fatal(err)
+			case tc.status == 0 && f.Main().Width() != 16:
+				t.Errorf("width %d", f.Main().Width())
+			case tc.status != 0 && err == nil:
+				t.Error("no error")
+			case tc.status > 0 && (!errors.As(err, &he) || he.Status != tc.status):
+				t.Errorf("error %v, want the status %d", err, tc.status)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(ranges) != tc.requests || sent != tc.bytes {
+				t.Errorf("%d requests %q and %d bytes, want %d requests and %d bytes", len(ranges), ranges, sent, tc.requests, tc.bytes)
+			}
+		})
+	}
+}
+
+// An IFD near the end of the file, where GDAL's GTiff driver writes a mask's, takes
+// two reads past the prefix: the first runs past the end and the second reads to it.
+func TestOpenIFDNearTheEnd(t *testing.T) {
+	ctx := context.Background()
+	src := newMemSource(t, 16, 16, 1, "uint8")
+	data := writeCOG(t, cog.Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16, Compress: cog.None}, src)
+	// Append a copy of the first IFD after 20,000 bytes, as the next IFD.
+	le := binary.LittleEndian
+	first := int(le.Uint32(data[4:]))
+	end := first + 2 + 12*int(le.Uint16(data[first:]))
+	if le.Uint32(data[end:]) != 0 {
+		t.Fatal("the file has a second IFD")
+	}
+	ifd := append([]byte(nil), data[first:end+4]...)
+	data = append(data, make([]byte, 20000-len(data))...)
+	le.PutUint32(data[end:], uint32(len(data)))
+	data = append(data, ifd...)
+
+	st := &countingStore{Store: memStore(t, "a.tif", data)}
+	f, err := geotiff.Open(ctx, st, "a.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.AllImages()); n != 2 || len(f.Warnings()) != 0 {
+		t.Errorf("%d images, warnings %q", n, f.Warnings())
+	}
+	want := []zarr.ByteRange{{Offset: 0, Length: 16 << 10}, {Offset: 20000, Length: 16 << 10}, {Offset: 20000, Length: int64(len(ifd))}}
+	if !slices.Equal(st.requests, want) {
+		t.Errorf("requests %v, want %v", st.requests, want)
 	}
 }
 
