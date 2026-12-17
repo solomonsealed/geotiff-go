@@ -161,6 +161,11 @@ type segment struct {
 // IFD, but not the block offset arrays or any tile. A nil opts takes the
 // defaults.
 //
+// Open guesses how much to read, and its guess can run past the end of the
+// file. The store has to refuse that with a *zarr.RangeError, as zarr-go's
+// stores do, or return the bytes there are. Any other error from the store is
+// returned.
+//
 // As in GDAL, only the first IFD has to be valid. A later IFD that is broken or
 // repeats an earlier one ends the chain, and Warnings says so.
 func Open(ctx context.Context, st zarr.Store, key string, opts *Options) (*File, error) {
@@ -226,16 +231,13 @@ func (f *File) Main() *Image { return f.images[0] }
 // largest first. It is the same as img.Overviews().
 func (f *File) Overviews(img *Image) []*Image { return img.overviews }
 
-// fetchUpTo reads up to want bytes at off, for reads whose length is a guess. A
-// store may refuse a range that runs past the end of a file, and there is no
-// way to ask its size, so on an error this halves the range down to at least
-// bytes. A file too small for that gets the first error.
+// fetchUpTo reads up to want bytes at off, and at least atLeast, for reads whose
+// length is a guess. A store refuses a range that runs past the end of a file
+// with a *zarr.RangeError, which gives the file's size, and this reads again once,
+// to the end. A store that doesn't know the size gets the range halved down to
+// atLeast. Any other error is returned at once.
 func (f *File) fetchUpTo(ctx context.Context, off, want, atLeast int64) ([]byte, error) {
-	var firstErr error
-	for n := want; ; n /= 2 {
-		if n < atLeast {
-			n = atLeast
-		}
+	for n := want; ; {
 		data, ok, err := f.store.Get(ctx, f.key, zarr.ByteRange{Offset: off, Length: n})
 		if err == nil && !ok {
 			return nil, fmt.Errorf("geotiff: %q: %w", f.key, fs.ErrNotExist)
@@ -243,12 +245,19 @@ func (f *File) fetchUpTo(ctx context.Context, off, want, atLeast int64) ([]byte,
 		if err == nil {
 			return data, nil
 		}
-		if firstErr == nil {
-			firstErr = err
+		next := int64(-1)
+		var re *zarr.RangeError
+		if errors.As(err, &re) {
+			next = max(n/2, atLeast)
+			if re.Size >= 0 {
+				next = re.Size - off
+			}
 		}
-		if n == atLeast || ctx.Err() != nil {
-			return nil, fmt.Errorf("geotiff: reading %q: %w", f.key, firstErr)
+		// A shorter range, and one that still holds what is needed, or the error.
+		if next >= n || next < atLeast {
+			return nil, fmt.Errorf("geotiff: reading %q: %w", f.key, err)
 		}
+		n = next
 	}
 }
 

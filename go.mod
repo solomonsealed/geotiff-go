@@ -7,4 +7,4 @@ require (
 	github.com/ulikunitz/xz v0.5.18
 )
 
-require github.com/solomonsealed/zarr-go v0.1.0
+require github.com/solomonsealed/zarr-go v0.2.1-0.20261217072940-38435b539a95
