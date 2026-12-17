@@ -1004,25 +1004,31 @@ func (p *plan) header() ([]byte, error) {
 	return out, nil
 }
 
-// overviewSizes decides a file's overview levels, as GDAL's COG driver does.
-func overviewSizes(s *Spec, src Source) (levels []Size, build bool, err error) {
+// overviewSizes decides a file's overview levels, as GDAL's COG driver does, and
+// how many of the smallest are built.
+func overviewSizes(s *Spec, src Source) (levels []Size, built int, err error) {
 	mode := s.Overviews.Mode
 	if mode == "" {
 		mode = OverviewsAuto
 	}
 	if mode == OverviewsNone {
-		return nil, false, nil
+		return nil, 0, nil
 	}
+	// The levels are built from full resolution, or with Complete from the
+	// smallest supplied level.
+	w, h := s.Width, s.Height
 	supplied := src.Levels()
 	if mode != OverviewsIgnoreExisting && len(supplied) > 0 {
-		return supplied, false, nil
+		if !s.Overviews.Complete {
+			return supplied, 0, nil
+		}
+		levels = slices.Clone(supplied)
+		w, h = levels[len(levels)-1].Width, levels[len(levels)-1].Height
+	} else if mode == OverviewsForceExisting {
+		return nil, 0, nil
 	}
-	if mode == OverviewsForceExisting {
-		return nil, false, nil
-	}
-	sizes := overview.Sizes(s.Width, s.Height, s.BlockSize)
+	sizes := overview.Sizes(w, h, s.BlockSize)
 	if s.Overviews.Count > 0 {
-		w, h := s.Width, s.Height
 		sizes = nil
 		for len(sizes) < s.Overviews.Count && (w > 1 || h > 1) {
 			w, h = max(w/2, 1), max(h/2, 1)
@@ -1030,13 +1036,13 @@ func overviewSizes(s *Spec, src Source) (levels []Size, build bool, err error) {
 		}
 	}
 	if len(sizes) == 0 {
-		return nil, false, nil
+		return levels, 0, nil
 	}
 	if s.Overviews.Resampling == "" {
-		return nil, false, specError("overviews must be built, and Overviews.Resampling is not set: GDAL's default, CUBIC, is not available here")
+		return nil, 0, specError("overviews must be built, and Overviews.Resampling is not set: GDAL's default, CUBIC, is not available here")
 	}
 	for _, sz := range sizes {
 		levels = append(levels, Size{sz[0], sz[1]})
 	}
-	return levels, true, nil
+	return levels, len(sizes), nil
 }
