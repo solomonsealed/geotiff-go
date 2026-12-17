@@ -372,6 +372,84 @@ func TestOpenIFDNearTheEnd(t *testing.T) {
 	}
 }
 
+// maskedSource is a memSource with a mask: the left half of each row is invalid.
+type maskedSource struct{ *memSource }
+
+func (m maskedSource) ReadMask(_ context.Context, level int, w geotiff.Window) (*zarr.NDArray, error) {
+	out := make([]byte, w.Width*w.Height)
+	for y := range w.Height {
+		for x := range w.Width {
+			if w.Col+x >= m.width/2 {
+				out[y*w.Width+x] = 255
+			}
+		}
+	}
+	return &zarr.NDArray{Shape: []uint64{uint64(w.Height), uint64(w.Width)}, DataType: zarr.MustDataType("uint8"), Data: out}, nil
+}
+
+// dropAt is a store whose reads at one offset fail, as a dropped connection does.
+type dropAt struct {
+	zarr.Store
+	offset int64
+}
+
+var errReset = errors.New("connection reset")
+
+func (s dropAt) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	if r.Offset == s.offset {
+		return nil, false, errReset
+	}
+	return s.Store.Get(ctx, key, r)
+}
+
+// A later IFD that can't be read is an error from Open, and not a file without its
+// mask or overviews. One past the end of the file ends the chain with a warning.
+func TestOpenFailsWhenAnIFDCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	src := maskedSource{newMemSource(t, 256, 256, 1, "uint8")}
+	data := writeCOG(t, cog.Spec{Width: 256, Height: 256, Bands: 1, DataType: "uint8", BlockSize: 128,
+		Mask: true, Overviews: cog.Overviews{Resampling: cog.Nearest}}, src)
+	st := memStore(t, "a.tif", data)
+	// A short prefix leaves each IFD to requests of its own, as a mask's IFD is
+	// in a file from GDAL's GTiff driver, which writes it after the tiles.
+	opts := &geotiff.Options{PrefixSize: 64}
+	f, err := geotiff.Open(ctx, st, "a.tif", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := f.Main()
+	if img.Mask() == nil || len(img.Overviews()) == 0 || len(f.Warnings()) != 0 {
+		t.Fatalf("mask %t, %d overviews, warnings %q", img.Mask() != nil, len(img.Overviews()), f.Warnings())
+	}
+	mask := img.Mask()
+	for name, off := range map[string]int64{
+		"mask":               mask.IFDOffset(),
+		"overview":           img.Overviews()[0].IFDOffset(),
+		"mask's next offset": mask.IFDOffset() + 2 + 12*int64(len(mask.Tags())),
+	} {
+		got, err := geotiff.Open(ctx, dropAt{st, off}, "a.tif", opts)
+		if !errors.Is(err, errReset) {
+			t.Errorf("%s: error %v", name, err)
+			if got != nil {
+				t.Errorf("%s: opened with a mask: %t, %d overviews, and warnings %q", name, got.Main().Mask() != nil, len(got.Main().Overviews()), got.Warnings())
+			}
+		}
+	}
+
+	// The same IFD past the end of a cut file ends the chain.
+	last := f.AllImages()[len(f.AllImages())-1].IFDOffset()
+	for _, size := range []int64{last, last + 10} {
+		got, err := geotiff.Open(ctx, memStore(t, "a.tif", data[:size]), "a.tif", opts)
+		if err != nil {
+			t.Errorf("cut at %d: %v", size, err)
+			continue
+		}
+		if len(got.AllImages()) != len(f.AllImages())-1 || len(got.Warnings()) != 1 {
+			t.Errorf("cut at %d: %d IFDs of %d, warnings %q", size, len(got.AllImages()), len(f.AllImages()), got.Warnings())
+		}
+	}
+}
+
 func TestOpenErrors(t *testing.T) {
 	ctx := context.Background()
 	st := zarr.NewMemoryStore()

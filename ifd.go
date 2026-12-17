@@ -3,9 +3,12 @@ package geotiff
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
+
+	zarr "github.com/solomonsealed/zarr-go"
 )
 
 // The TIFF tags this package uses.
@@ -193,8 +196,9 @@ func isBlockArray(id uint16) bool {
 	return false
 }
 
-// readChain walks the IFD chain. An error in the first IFD fails Open; later
-// ones end the chain.
+// readChain walks the IFD chain. An error in the first IFD fails Open. A later
+// IFD that is broken or past the end of the file ends the chain, and a read that
+// fails there fails Open.
 func (f *File) readChain(ctx context.Context) error {
 	seen := map[int64]bool{}
 	off := f.first
@@ -226,6 +230,9 @@ func (f *File) readChain(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if !describesFile(err) {
+			return err
+		}
 		f.warnings = append(f.warnings, fmt.Sprintf("IFD at %d: %v", off, err))
 		break
 	}
@@ -233,6 +240,13 @@ func (f *File) readChain(ctx context.Context) error {
 		return fmt.Errorf("%w: no IFD", ErrCorrupt)
 	}
 	return nil
+}
+
+// describesFile reports whether err is about the file's bytes, as a broken IFD or
+// a range past the end of the file is, rather than a read that failed.
+func describesFile(err error) bool {
+	return errors.Is(err, ErrCorrupt) || errors.Is(err, ErrLimit) || errors.Is(err, ErrUnsupported) ||
+		errors.Is(err, zarr.ErrOutOfRange)
 }
 
 // readIFD reads the tags of the IFD at off and the offset of the next one.
@@ -269,10 +283,12 @@ func (f *File) readIFD(ctx context.Context, off int64) ([]Tag, int64, error) {
 	var next int64
 	if nb, err := f.fetch(ctx, off+countSize+n*entrySize, nextSize); err != nil {
 		// A file may end right after its last IFD's entries, without a next
-		// offset, and libtiff treats that as the last IFD. A store can't tell
-		// that from a failed read, so say so.
+		// offset, and libtiff treats that as the last IFD.
 		if ctx.Err() != nil {
 			return nil, 0, ctx.Err()
+		}
+		if !describesFile(err) {
+			return nil, 0, err
 		}
 		f.warnings = append(f.warnings, fmt.Sprintf("IFD at %d: no next offset: %v", off, err))
 	} else if f.big {
