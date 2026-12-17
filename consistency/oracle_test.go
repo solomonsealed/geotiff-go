@@ -307,6 +307,13 @@ func sameAsRecorded(lines []string) bool {
 func TestMain(m *testing.M) {
 	flag.Parse()
 	code := m.Run()
+	// Where GDAL's answers came from. The line follows every test, so a log without
+	// it was cut short.
+	if live() {
+		fmt.Println("consistency: live, against oracle.py")
+	} else {
+		fmt.Println("consistency: replay of", recordingsFile)
+	}
 	lines := summary.lines()
 	for _, l := range lines {
 		fmt.Println(l)
