@@ -161,6 +161,14 @@ and validating about 315 KB more, of which 116 KB is the EPSG table.
 | `cmd/geotiff` | A CLI: `info`, `validate`, `read`, `translate` |
 | `examples/worker` | A Cloudflare Worker reading a COG from R2 |
 
+## Validate a COG from the CLI
+
+`geotiff validate` runs structural checks on HTTP, HTTPS, and S3 URLs by default.
+Pass `-full` to also check tile order, leaders, and trailers where applicable.
+Full validation can require roughly one request per tile on a remote file.
+Local files default to full validation. Use `-full=false` for structural checks
+on either input type, or `-q` to suppress the validation report.
+
 ## What it doesn't do
 
 Reprojection, JPEG, WebP, LERC, JPEG XL, CCITT and old-style JPEG, odd bit depths,

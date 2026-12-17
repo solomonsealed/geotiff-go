@@ -2,7 +2,7 @@
 // paths, http(s):// URLs and s3:// URLs.
 //
 //	geotiff info FILE
-//	geotiff validate [-full] [-q] FILE
+//	geotiff validate [-full[=BOOL]] [-q] FILE
 //	geotiff read [-window col,row,width,height] [-ifd N] [-band N] [-o out.bin] FILE
 //	geotiff translate [options] IN OUT
 package main
@@ -33,11 +33,12 @@ const usage = `geotiff inspects, validates, reads and writes GeoTIFFs and COGs.
 
 usage:
   geotiff info [-json] FILE            structure, georeferencing and metadata
-  geotiff validate [-full] [-q] FILE   check COG structure, like GDAL's validator
+  geotiff validate [-full[=BOOL]] [-q] FILE   check a COG
   geotiff read [flags] FILE            write pixels as raw little-endian samples
   geotiff translate [flags] IN OUT     write a COG
 
 FILE is a local path, an http(s):// URL, or an s3://bucket/key URL.
+Validation defaults to full checks for local files and structural checks for URLs.
 Run a command with -h for its flags.
 `
 
@@ -74,10 +75,19 @@ func main() {
 	os.Exit(code)
 }
 
+// inputScheme returns the scheme of a supported URL, or empty for a local path.
+func inputScheme(name string) string {
+	scheme, _, ok := strings.Cut(name, "://")
+	if ok && (scheme == "http" || scheme == "https" || scheme == "s3") {
+		return scheme
+	}
+	return ""
+}
+
 // openStore returns a store and key for a local path or a URL.
 func openStore(name string) (zarr.Store, string, error) {
-	switch {
-	case strings.HasPrefix(name, "http://"), strings.HasPrefix(name, "https://"):
+	switch inputScheme(name) {
+	case "http", "https":
 		st, key, err := httpstore.NewObject(name, nil)
 		if err != nil {
 			return nil, "", err
@@ -87,7 +97,7 @@ func openStore(name string) (zarr.Store, string, error) {
 			return st, key, nil
 		}
 		return &httpFileStore{HTTP: st, key: key, url: u}, key, nil
-	case strings.HasPrefix(name, "s3://"):
+	case "s3":
 		u, err := url.Parse(name)
 		if err != nil {
 			return nil, "", err
@@ -308,7 +318,7 @@ func typeName(ii imageInfo) string {
 
 func runValidate(ctx context.Context, args []string, w io.Writer) (int, error) {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
-	full := fs.Bool("full", true, "check each tile's leader and trailer")
+	full := fs.Bool("full", false, "check each tile's leader and trailer (default for local files, optional for URLs)")
 	quiet := fs.Bool("q", false, "print nothing; only the exit status tells")
 	if err := fs.Parse(args); err != nil {
 		return 0, err
@@ -316,18 +326,30 @@ func runValidate(ctx context.Context, args []string, w io.Writer) (int, error) {
 	if fs.NArg() != 1 {
 		return 0, errors.New("validate needs one FILE")
 	}
-	st, key, err := openStore(fs.Arg(0))
+	name := fs.Arg(0)
+	checkTiles := inputScheme(name) == ""
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "full" {
+			checkTiles = *full
+		}
+	})
+	st, key, err := openStore(name)
 	if err != nil {
 		return 0, err
 	}
-	r, err := cog.Validate(ctx, st, key, &cog.ValidateOptions{Full: *full})
+	r, err := cog.Validate(ctx, st, key, &cog.ValidateOptions{Full: checkTiles})
 	if err != nil {
 		if !*quiet {
-			fmt.Fprintf(w, "%s is NOT a valid cloud optimized GeoTIFF : %v\n", fs.Arg(0), err)
+			fmt.Fprintf(w, "%s is NOT a valid cloud optimized GeoTIFF : %v\n", name, err)
 		}
 		return 1, nil
 	}
 	if !*quiet {
+		if checkTiles {
+			fmt.Fprintln(w, "Full validation includes per-tile checks where applicable.")
+		} else {
+			fmt.Fprintln(w, "Structural checks only. Use -full to enable per-tile checks.")
+		}
 		if len(r.Warnings) > 0 {
 			fmt.Fprintln(w, "The following warnings were found:")
 			for _, s := range r.Warnings {
@@ -336,13 +358,13 @@ func runValidate(ctx context.Context, args []string, w io.Writer) (int, error) {
 			fmt.Fprintln(w)
 		}
 		if len(r.Errors) > 0 {
-			fmt.Fprintf(w, "%s is NOT a valid cloud optimized GeoTIFF.\nThe following errors were found:\n", fs.Arg(0))
+			fmt.Fprintf(w, "%s is NOT a valid cloud optimized GeoTIFF.\nThe following errors were found:\n", name)
 			for _, s := range r.Errors {
 				fmt.Fprintf(w, " - %s\n", s)
 			}
 			fmt.Fprintln(w)
 		} else {
-			fmt.Fprintf(w, "%s is a valid cloud optimized GeoTIFF\n", fs.Arg(0))
+			fmt.Fprintf(w, "%s is a valid cloud optimized GeoTIFF\n", name)
 			if len(r.Warnings) == 0 {
 				fmt.Fprintf(w, "\nThe size of all IFD headers is %d bytes\n", r.HeadersSize())
 			}

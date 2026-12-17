@@ -38,6 +38,8 @@ Target `main` for independent PRs. If a PR depends on another PR in this reposit
 
 Record the candidate commit, Go version, platforms, dependency and migration notes, compatibility results, and a downstream test or why one does not apply. See the [release checklist](https://github.com/solomonsealed/geotiff-go/issues/10).
 
+For the first release, call out the `geotiff validate` default for URLs. Scripts that relied on per-tile checks over HTTP or S3 should pass `-full` explicitly. See the [CLI examples and defaults](README.md#validate-a-cog-from-the-cli).
+
 For changes that affect COG export, use a disposable [icechunk-utm](https://github.com/solomonsealed/icechunk-utm) checkout and set `candidate` to the proposed GeoTIFF tag or pushed commit SHA. From the UTM checkout, select and verify the candidate, then run the export round trip.
 
 ```sh
