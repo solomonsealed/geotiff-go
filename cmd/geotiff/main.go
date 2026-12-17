@@ -17,7 +17,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -79,17 +78,15 @@ func main() {
 func openStore(name string) (zarr.Store, string, error) {
 	switch {
 	case strings.HasPrefix(name, "http://"), strings.HasPrefix(name, "https://"):
-		u, err := url.Parse(name)
+		st, key, err := httpstore.NewObject(name, nil)
 		if err != nil {
 			return nil, "", err
 		}
-		dir, file := path.Split(u.Path)
-		u.Path = dir
-		st, err := httpstore.New(u.String(), nil)
-		if err != nil {
-			return nil, "", err
+		u, _ := url.Parse(name) // NewObject validated the URL.
+		if u.RawQuery != "" || u.ForceQuery {
+			return st, key, nil
 		}
-		return st, file, nil
+		return &httpFileStore{HTTP: st, key: key, url: u}, key, nil
 	case strings.HasPrefix(name, "s3://"):
 		u, err := url.Parse(name)
 		if err != nil {
@@ -110,6 +107,29 @@ func openStore(name string) (zarr.Store, string, error) {
 		dir = "."
 	}
 	return zarr.NewLocalStore(dir), file, nil
+}
+
+// httpFileStore also lets validation discover external overviews and masks
+// when the input URL has no query tied to that object.
+type httpFileStore struct {
+	*httpstore.HTTP
+	key string
+	url *url.URL
+}
+
+func (s *httpFileStore) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	suffix, match := strings.CutPrefix(key, s.key)
+	if !match || (suffix != ".ovr" && suffix != ".msk") {
+		return s.HTTP.Get(ctx, key, r)
+	}
+	u := *s.url
+	u.RawPath = u.EscapedPath() + suffix
+	u.Path += suffix
+	st, _, err := httpstore.NewObject(u.String(), nil)
+	if err != nil {
+		return nil, false, err
+	}
+	return st.Get(ctx, key, r)
 }
 
 func open(ctx context.Context, name string) (*geotiff.File, error) {

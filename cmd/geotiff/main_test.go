@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	geotiff "github.com/solomonsealed/geotiff-go"
 	"github.com/solomonsealed/geotiff-go/cog"
@@ -361,6 +364,7 @@ func TestOpenStore(t *testing.T) {
 	for _, c := range []struct{ in, key string }{
 		{"https://example.com/a/b/c.tif", "c.tif"},
 		{"http://example.com/c.tif", "c.tif"},
+		{"https://example.com/dem/a%20b.tif?versionId=123", "a b.tif"},
 		{"s3://bucket/dir/c.tif", "dir/c.tif"},
 		{"/tmp/x/c.tif", "c.tif"},
 		{"c.tif", "c.tif"},
@@ -369,5 +373,49 @@ func TestOpenStore(t *testing.T) {
 		if err != nil || st == nil || key != c.key {
 			t.Errorf("%s: %v %q %v", c.in, st, key, err)
 		}
+	}
+}
+
+func TestHTTPFileStorePreservesURL(t *testing.T) {
+	for _, tc := range []struct {
+		uri     string
+		sidecar string
+	}{
+		{"/dem/plain.tif", "/dem/plain.tif.ovr"},
+		{"/dem/tile.tif?versionId=123", ""},
+		{"/dem/a%2fb%20c.tif?signature=ab%2Bc&versionId=123", ""},
+		{"/dem/a%2fb%20c.tif", "/dem/a%2fb%20c.tif.ovr"},
+	} {
+		t.Run(tc.uri, func(t *testing.T) {
+			requests := make(chan string, 3)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.RequestURI
+				http.ServeContent(w, r, "tile.tif", time.Time{}, strings.NewReader("abc"))
+			}))
+			defer srv.Close()
+			st, key, err := openStore(srv.URL + tc.uri)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := zarr.ByteRange{Offset: 1, Length: 1}
+			data, ok, err := st.Get(t.Context(), key, r)
+			if err != nil || !ok || string(data) != "b" {
+				t.Fatalf("object read: %q, %t, %v", data, ok, err)
+			}
+			if got := <-requests; got != tc.uri {
+				t.Fatalf("request URI = %q, want %q", got, tc.uri)
+			}
+			_, ok, err = st.Get(t.Context(), key+".ovr", r)
+			if err != nil || ok != (tc.sidecar != "") {
+				t.Fatalf("sidecar present = %t, error = %v", ok, err)
+			}
+			if ok {
+				if got := <-requests; got != tc.sidecar {
+					t.Fatalf("sidecar URI = %q, want %q", got, tc.sidecar)
+				}
+			} else if len(requests) != 0 {
+				t.Fatal("requested a sidecar for a URL with a query")
+			}
+		})
 	}
 }
