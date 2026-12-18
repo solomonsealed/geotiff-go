@@ -121,15 +121,19 @@ func FuzzRead(f *testing.F) {
 	})
 }
 
-// FuzzValidate runs the COG validator on any file.
+// FuzzValidate runs the COG validator on any file. No request it makes may be
+// longer than a file's tag values or a block array can be under fuzzLimits, or
+// run to the end of the file.
 func FuzzValidate(f *testing.F) {
 	for _, s := range seedFiles(f) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		ctx := context.Background()
-		st := zarr.NewMemoryStore()
-		st.Set(ctx, "f", data)
+		mem := zarr.NewMemoryStore()
+		mem.Set(ctx, "f", data)
+		st := &rangeLimitStore{Store: mem, limit: max(fuzzLimits.MaxTagBytes, fuzzLimits.MaxBlockArrayBytes)}
 		cog.Validate(ctx, st, "f", &cog.ValidateOptions{Full: true, Open: &geotiff.Options{Limits: fuzzLimits}})
+		st.check(t)
 	})
 }

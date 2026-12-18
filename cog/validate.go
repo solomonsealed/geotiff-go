@@ -36,7 +36,9 @@ type ValidateOptions struct {
 	// and this one's unless SkipTiled is set.
 	SkipTiled bool
 	// Open passes options to geotiff.Open. Its Concurrency also limits the
-	// requests the full check has in flight.
+	// requests the full check has in flight. Its Limits also bound the
+	// validator's own reads: MaxTagBytes the ghost area, and MaxBlockArrayBytes
+	// each request for leaders and trailers.
 	Open *geotiff.Options
 }
 
@@ -129,9 +131,19 @@ func validateFile(ctx context.Context, st zarr.Store, f *geotiff.File, opts *Val
 				}
 				size = 10*size + int(c-'0')
 			}
-			text, ok, err := st.Get(ctx, f.Key(), zarr.ByteRange{Offset: expected + int64(len(pattern)), Length: int64(size)})
-			if err != nil {
-				return nil, err
+			// The area is metadata, so it counts against MaxTagBytes, whose
+			// defaults are past the most six digits can declare.
+			if opts.Open != nil && opts.Open.Limits.MaxTagBytes > 0 && int64(size) > opts.Open.Limits.MaxTagBytes {
+				return nil, fmt.Errorf("%w: %w: a ghost area of %d bytes", ErrNotGeoTIFF, geotiff.ErrLimit, size)
+			}
+			// An area of size 0 is empty, as the script reads it. To a store, a
+			// length of 0 means to the end of the file.
+			var text []byte
+			if size > 0 {
+				text, ok, err = st.Get(ctx, f.Key(), zarr.ByteRange{Offset: expected + int64(len(pattern)), Length: int64(size)})
+				if err != nil {
+					return nil, err
+				}
 			}
 			if ok {
 				md := string(text)
@@ -232,11 +244,17 @@ func validateFile(ctx context.Context, st zarr.Store, f *geotiff.File, opts *Val
 			}
 		}
 		concurrency := runtime.GOMAXPROCS(0)
-		if opts.Open != nil && opts.Open.Concurrency > 0 {
-			concurrency = opts.Open.Concurrency
+		maxRun := int64(maxPrefetchRun)
+		if opts.Open != nil {
+			if opts.Open.Concurrency > 0 {
+				concurrency = opts.Open.Concurrency
+			}
+			if l := opts.Open.Limits.MaxBlockArrayBytes; l > 0 {
+				maxRun = min(maxRun, l)
+			}
 		}
 		c := fullChecker{ctx: ctx, st: st, key: f.Key(), r: r, orderMajor: orderMajor, leader: leader, trailer: trailer}
-		c.prefetch(bands, concurrency)
+		c.prefetch(bands, concurrency, maxRun)
 		for _, b := range bands {
 			if err := c.band(b.name, b.img, b.maskInterleaved); err != nil {
 				return nil, err
@@ -288,14 +306,18 @@ type fetched struct {
 	data []byte
 }
 
+// maxPrefetchRun bounds a request of prefetch's. In GDAL's layout a run is a
+// trailer and the next leader, 12 bytes: only a malformed file makes a long one.
+const maxPrefetchRun = 1 << 20
+
 // prefetch fetches every leader and trailer that checking the bands will read.
-// Ranges that touch or overlap share a request: in GDAL's layout a block's
-// trailer runs into the leader of the next block, or of its mask's block. Up to
-// concurrency requests are in flight. A run whose request fails stops the
-// fetching and is left out, and so is anything after a block that can't be
-// found: the check then reads those ranges one by one, as the script does, and
-// returns the same error.
-func (c *fullChecker) prefetch(bands []fullBand, concurrency int) {
+// Ranges that touch or overlap share a request of up to maxRun bytes: in GDAL's
+// layout a block's trailer runs into the leader of the next block, or of its
+// mask's block. Up to concurrency requests are in flight. A run whose request
+// fails stops the fetching and is left out, and so is anything after a block
+// that can't be found: the check then reads those ranges one by one, as the
+// script does, and returns the same error.
+func (c *fullChecker) prefetch(bands []fullBand, concurrency int, maxRun int64) {
 	type span struct{ off, end int64 }
 	var spans []span
 plan:
@@ -324,7 +346,7 @@ plan:
 	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.off, b.off) })
 	runs := spans[:0]
 	for _, s := range spans {
-		if n := len(runs); n > 0 && s.off <= runs[n-1].end {
+		if n := len(runs); n > 0 && s.off <= runs[n-1].end && max(runs[n-1].end, s.end)-runs[n-1].off <= maxRun {
 			runs[n-1].end = max(runs[n-1].end, s.end)
 		} else {
 			runs = append(runs, s)
