@@ -361,17 +361,21 @@ func TestTranslateRefusesAPalette(t *testing.T) {
 }
 
 func TestOpenStore(t *testing.T) {
-	for _, c := range []struct{ in, key string }{
-		{"https://example.com/a/b/c.tif", "c.tif"},
-		{"http://example.com/c.tif", "c.tif"},
-		{"https://example.com/dem/a%20b.tif?versionId=123", "a b.tif"},
-		{"s3://bucket/dir/c.tif", "dir/c.tif"},
-		{"/tmp/x/c.tif", "c.tif"},
-		{"c.tif", "c.tif"},
+	for _, c := range []struct{ in, key, scheme string }{
+		{"https://example.com/a/b/c.tif", "c.tif", "https"},
+		{"http://example.com/c.tif", "c.tif", "http"},
+		{"https://example.com/dem/a%20b.tif?versionId=123", "a b.tif", "https"},
+		{"s3://bucket/dir/c.tif", "dir/c.tif", "s3"},
+		{"/tmp/x/c.tif", "c.tif", ""},
+		{"c.tif", "c.tif", ""},
+		{"s3", "s3", ""},
 	} {
 		st, key, err := openStore(c.in)
 		if err != nil || st == nil || key != c.key {
 			t.Errorf("%s: %v %q %v", c.in, st, key, err)
+		}
+		if got := inputScheme(c.in); got != c.scheme {
+			t.Errorf("%s: scheme %q, want %q", c.in, got, c.scheme)
 		}
 	}
 }
