@@ -354,6 +354,8 @@ func TestTranslateRefusesAPalette(t *testing.T) {
 	}
 	if err := runTranslate(t.Context(), []string{in, out}); !errors.Is(err, geotiff.ErrUnsupported) {
 		t.Errorf("translate of a palette: %v", err)
+	} else if !strings.Contains(err.Error(), "unsupported TIFF feature: a palette") {
+		t.Errorf("translate diagnostic: %v", err)
 	}
 	if _, err := os.Stat(out); err == nil {
 		t.Error("the refused translate wrote a file")

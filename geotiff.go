@@ -29,8 +29,8 @@ import (
 var (
 	// ErrNotTIFF is returned by Open for data that is not a TIFF file.
 	ErrNotTIFF = errors.New("geotiff: not a TIFF file")
-	// ErrUnsupported is returned for a valid file this package does not
-	// read, such as one compressed with JPEG. It is the same error as
+	// ErrUnsupported is returned for valid TIFF features this package cannot
+	// read or write, such as JPEG compression. It is the same error as
 	// codec.ErrUnsupported.
 	ErrUnsupported = codec.ErrUnsupported
 	// ErrCorrupt is returned for data that breaks the format. It is the same
