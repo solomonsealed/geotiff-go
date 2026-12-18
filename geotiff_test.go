@@ -798,6 +798,29 @@ func TestAccessors(t *testing.T) {
 	}
 }
 
+// The writer escapes a UTF-8 byte-order mark as GDAL does, as the reference
+// &#xFEFF;, and the reader reads it back as the same three bytes.
+func TestMetadataNumericReference(t *testing.T) {
+	ctx := context.Background()
+	want := "\xef\xbb\xbfsurveyed"
+	data := writeCOG(t, cog.Spec{
+		Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16,
+		Overviews: cog.Overviews{Mode: cog.OverviewsNone},
+		Metadata:  map[string]string{"NOTE": want},
+	}, newMemSource(t, 16, 16, 1, "uint8"))
+	f, err := geotiff.Open(ctx, memStore(t, "f.tif", data), "f.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag, _ := f.Main().Tag(geotiff.TagGDALMetadata)
+	if item := `<Item name="NOTE">&amp;#xFEFF;surveyed</Item>`; !strings.Contains(tag.Text(), item) {
+		t.Fatalf("GDAL_METADATA %q has no %q", tag.Text(), item)
+	}
+	if got := f.Main().Metadata("")["NOTE"]; got != want {
+		t.Errorf("NOTE read back as %q, want %q", got, want)
+	}
+}
+
 // Concurrent reads must be safe; run with -race.
 func TestConcurrentReads(t *testing.T) {
 	ctx := context.Background()
