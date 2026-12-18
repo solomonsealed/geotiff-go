@@ -438,6 +438,63 @@ func (m maskedSource) ReadMask(_ context.Context, level int, w geotiff.Window) (
 	return &zarr.NDArray{Shape: []uint64{uint64(w.Height), uint64(w.Width)}, DataType: zarr.MustDataType("uint8"), Data: out}, nil
 }
 
+// A read that repeats a band fills every copy, of a 1-bit mask as of an image.
+func TestMaskReadWithRepeatedBand(t *testing.T) {
+	ctx := context.Background()
+	data := writeCOG(t, cog.Spec{
+		Width: 40, Height: 30, Bands: 2, DataType: "uint8", BlockSize: 16, Mask: true,
+		Overviews: cog.Overviews{Mode: cog.OverviewsNone},
+	}, maskedSource{newMemSource(t, 40, 30, 2, "uint8")})
+	f, err := geotiff.Open(ctx, memStore(t, "f.tif", data), "f.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := f.Main()
+	mask := img.Mask()
+	if mask == nil || mask.BitsPerSample() != 1 {
+		t.Fatalf("mask %v", mask)
+	}
+	// Across tiles, and across the mask's edge at column 20.
+	win := geotiff.Window{Col: 3, Row: 5, Width: 30, Height: 20}
+	plane := win.Width * win.Height
+	maskPlane := make([]byte, plane)
+	for i := range maskPlane {
+		if win.Col+i%win.Width >= 20 {
+			maskPlane[i] = 255
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		img   *geotiff.Image
+		bands []int
+	}{
+		{"image", img, []int{1, 0, 1}},
+		{"mask", mask, []int{0, 0, 0}},
+	} {
+		all, err := tc.img.Read(ctx, win, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.img == mask && !bytes.Equal(all.Data, maskPlane) {
+			t.Fatalf("mask: %d of %d pixels valid, want %d", bytes.Count(all.Data, []byte{255}), plane, bytes.Count(maskPlane, []byte{255}))
+		}
+		got, err := tc.img.Read(ctx, win, &geotiff.ReadOptions{Bands: tc.bands})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []uint64{3, uint64(win.Height), uint64(win.Width)}; !slices.Equal(got.Shape, want) {
+			t.Fatalf("%s: shape %v, want %v", tc.name, got.Shape, want)
+		}
+		for slot, b := range tc.bands {
+			dup, want := got.Data[slot*plane:(slot+1)*plane], all.Data[b*plane:(b+1)*plane]
+			if !bytes.Equal(dup, want) {
+				t.Errorf("%s: copy %d of band %d differs from a read of every band, with %d bytes of 255, not %d",
+					tc.name, slot, b, bytes.Count(dup, []byte{255}), bytes.Count(want, []byte{255}))
+			}
+		}
+	}
+}
+
 // dropAt is a store whose reads at one offset fail, as a dropped connection does.
 type dropAt struct {
 	zarr.Store
