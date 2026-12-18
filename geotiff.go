@@ -244,12 +244,13 @@ func (f *File) Structural() map[string]string { return f.ghost }
 // Warnings lists what Open tolerated in the file.
 func (f *File) Warnings() []string { return f.warnings }
 
-// Images returns every image in the chain that is neither an overview nor a
-// mask: normally one.
+// Images returns the first image in the chain and every later one that is
+// neither an overview nor a mask: normally one. An overview or mask that belongs
+// to no image is only in AllImages.
 func (f *File) Images() []*Image {
 	var out []*Image
 	for _, img := range f.images {
-		if img.parent == nil {
+		if img.standalone() {
 			out = append(out, img)
 		}
 	}
