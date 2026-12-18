@@ -29,8 +29,8 @@ const (
 	ZSTD       = 50000
 )
 
-// ErrUnsupported is returned for a compression without a registered codec.
-var ErrUnsupported = errors.New("codec: unsupported compression")
+// ErrUnsupported is returned for valid TIFF features this library does not support.
+var ErrUnsupported = errors.New("codec: unsupported TIFF feature")
 
 // ErrCorrupt is wrapped by the errors decoders return for invalid data.
 var ErrCorrupt = errors.New("codec: corrupt data")
@@ -106,7 +106,7 @@ func Registered() []int {
 func Decode(compression int, dst, src []byte, p Params) error {
 	c, ok := Lookup(compression)
 	if !ok {
-		return fmt.Errorf("%w: %s", ErrUnsupported, Name(compression))
+		return fmt.Errorf("%w: %s compression", ErrUnsupported, Name(compression))
 	}
 	if len(dst) == 0 {
 		return nil
@@ -119,7 +119,7 @@ func Decode(compression int, dst, src []byte, p Params) error {
 func Encode(compression int, dst, src []byte, p Params) ([]byte, error) {
 	c, ok := Lookup(compression)
 	if !ok {
-		return dst, fmt.Errorf("%w: %s", ErrUnsupported, Name(compression))
+		return dst, fmt.Errorf("%w: %s compression", ErrUnsupported, Name(compression))
 	}
 	return c.Encode(dst, src, p)
 }
