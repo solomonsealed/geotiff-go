@@ -133,7 +133,7 @@ func unescapeXML(s string) string {
 		case strings.HasPrefix(rest, "&quot;"):
 			b.WriteByte('"')
 			i += 6
-		case strings.HasPrefix(rest, "&#x"):
+		case strings.HasPrefix(rest, "&#x") || strings.HasPrefix(rest, "&#X"):
 			j := i + 3
 			var v int64
 			for j < len(s) && j < i+11 && isHex(s[j]) {
@@ -166,15 +166,17 @@ func unescapeXML(s string) string {
 	return b.String()
 }
 
-// writeCodePoint writes a numeric character reference's code point as UTF-8. One
-// that is not a Unicode scalar value, a surrogate or one past U+10FFFF, becomes
-// U+FFFD, as GDAL makes one past U+10FFFF.
+// writeCodePoint writes a numeric character reference's code point as UTF-8, as
+// GDAL does. GDAL writes nothing for 0 and U+FFFD for a value past U+10FFFF. A
+// surrogate, which GDAL writes as three bytes that are not UTF-8, is U+FFFD too.
 func writeCodePoint(b *strings.Builder, v int64) {
-	r := utf8.RuneError
-	if v <= utf8.MaxRune && utf8.ValidRune(rune(v)) {
-		r = rune(v)
+	switch {
+	case v == 0:
+	case v > utf8.MaxRune || !utf8.ValidRune(rune(v)):
+		b.WriteRune(utf8.RuneError)
+	default:
+		b.WriteRune(rune(v))
 	}
-	b.WriteRune(r)
 }
 
 func isHex(c byte) bool {
