@@ -501,6 +501,151 @@ func TestOpenFailsWhenAnIFDCannotBeRead(t *testing.T) {
 	}
 }
 
+// An overview or mask that can't attach belongs to no image, with a warning, and
+// the IFDs after it attach to the last image that is neither.
+func TestUnattachedIFDIsNoBase(t *testing.T) {
+	ctx := context.Background()
+	// A COG's first overview made an overview's mask, with no overview to belong
+	// to, before its second overview.
+	data, _ := testCOG(t)
+	le := binary.LittleEndian
+	first := le.Uint32(data[4:])
+	second := le.Uint32(data[first+2+12*uint32(le.Uint16(data[first:])):])
+	patched := false
+	for i := range uint32(le.Uint16(data[second:])) {
+		if e := data[second+2+12*i:]; le.Uint16(e) == geotiff.TagNewSubfileType {
+			le.PutUint32(e[8:], 5)
+			patched = true
+		}
+	}
+	if !patched {
+		t.Fatal("no NewSubfileType in the second IFD")
+	}
+	f, err := geotiff.Open(ctx, memStore(t, "f.tif", data), "f.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := f.AllImages()
+	if len(all) != 3 {
+		t.Fatalf("%d IFDs, want 3", len(all))
+	}
+	img, stray, ov := all[0], all[1], all[2]
+	if ovs := img.Overviews(); len(ovs) != 1 || ovs[0] != ov || ov.Base() != img {
+		t.Errorf("the main image has %d overviews, and IFD 2's base is IFD %d", len(ovs), ov.Base().Index())
+	}
+	if stray.Base() != stray || stray.IsMask() {
+		t.Errorf("IFD 1: base IFD %d, mask %t", stray.Base().Index(), stray.IsMask())
+	}
+	want := []string{fmt.Sprintf("IFD at %d: an overview's mask, 500x350x1, belongs to no image", stray.IFDOffset())}
+	if !slices.Equal(f.Warnings(), want) {
+		t.Errorf("warnings %q, want %q", f.Warnings(), want)
+	}
+	if images := f.Images(); len(images) != 1 || images[0] != img {
+		t.Errorf("%d images", len(images))
+	}
+
+	// Each case's IFDs are {NewSubfileType, width, height, bands}. An overview is
+	// 1, a mask 4 and an overview's mask 5.
+	main := [4]uint32{0, 8, 8, 1}
+	overviews := func(n int) [][4]uint32 { return slices.Repeat([][4]uint32{{1, 4, 4, 1}}, n) }
+	for _, tc := range []struct {
+		name string
+		ifds [][4]uint32
+		// Each IFD's parent, or -1.
+		parents []int
+	}{
+		{"overview's mask with no overview", [][4]uint32{main, {5, 4, 4, 1}, {1, 4, 4, 1}},
+			[]int{-1, -1, 0}},
+		{"second mask", [][4]uint32{main, {4, 8, 8, 1}, {4, 8, 8, 1}, {1, 4, 4, 1}, {5, 4, 4, 1}},
+			[]int{-1, 0, -1, 0, 3}},
+		{"mask of another size", [][4]uint32{main, {4, 4, 4, 1}, {4, 8, 8, 1}},
+			[]int{-1, -1, 0}},
+		{"overview with other bands", [][4]uint32{main, {1, 4, 4, 2}, {1, 4, 4, 1}},
+			[]int{-1, -1, 0}},
+		// GDAL keeps 30 overviews. The 31st's mask goes to the first overview.
+		{"31st overview", slices.Concat([][4]uint32{main}, overviews(31), [][4]uint32{{5, 4, 4, 1}}),
+			slices.Concat([]int{-1}, slices.Repeat([]int{0}, 30), []int{-1, 1})},
+		{"first IFD an overview", [][4]uint32{{1, 8, 8, 1}, {1, 4, 4, 1}},
+			[]int{-1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := geotiff.Open(ctx, memStore(t, "f.tif", ifdChain(tc.ifds)), "f.tif", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all := f.AllImages()
+			if len(all) != len(tc.ifds) {
+				t.Fatalf("%d IFDs, want %d", len(all), len(tc.ifds))
+			}
+			var wantWarnings []string
+			for i, img := range all {
+				parent := -1
+				for _, p := range all {
+					if p.Mask() == img || slices.Contains(p.Overviews(), img) {
+						parent = p.Index()
+					}
+				}
+				if parent != tc.parents[i] {
+					t.Errorf("IFD %d belongs to IFD %d, want %d", i, parent, tc.parents[i])
+				}
+				if i > 0 && tc.parents[i] == -1 {
+					wantWarnings = append(wantWarnings, fmt.Sprintf("IFD at %d: ", img.IFDOffset()))
+				}
+			}
+			warnings := f.Warnings()
+			if len(warnings) != len(wantWarnings) {
+				t.Fatalf("warnings %q, want one each for %q", warnings, wantWarnings)
+			}
+			for i, w := range warnings {
+				if !strings.HasPrefix(w, wantWarnings[i]) || !strings.HasSuffix(w, "belongs to no image") {
+					t.Errorf("warning %q, want one for %q", w, wantWarnings[i])
+				}
+			}
+			if images := f.Images(); len(images) != 1 || images[0] != all[0] {
+				t.Errorf("%d images", len(images))
+			}
+		})
+	}
+}
+
+// ifdChain builds a classic TIFF, little-endian, with a chain of IFDs from offset
+// 8. Each is an 8-bit strip of up to two bands, given as {NewSubfileType, width,
+// height, bands}.
+func ifdChain(ifds [][4]uint32) []byte {
+	le := binary.LittleEndian
+	const entries = 7
+	size := 2 + 12*entries + 4
+	strip := uint32(8 + len(ifds)*size)
+	out := []byte("II\x2a\x00\x08\x00\x00\x00")
+	for k, d := range ifds {
+		subfile, width, height, bands := d[0], d[1], d[2], d[3]
+		out = le.AppendUint16(out, entries)
+		for _, e := range []struct {
+			id, typ      uint16
+			count, value uint32
+		}{
+			{geotiff.TagNewSubfileType, geotiff.TypeLong, 1, subfile},
+			{geotiff.TagImageWidth, geotiff.TypeLong, 1, width},
+			{geotiff.TagImageLength, geotiff.TypeLong, 1, height},
+			{geotiff.TagBitsPerSample, geotiff.TypeShort, bands, 8 | 8<<16},
+			{geotiff.TagStripOffsets, geotiff.TypeLong, 1, strip},
+			{geotiff.TagSamplesPerPixel, geotiff.TypeShort, 1, bands},
+			{geotiff.TagStripByteCounts, geotiff.TypeLong, 1, width * height * bands},
+		} {
+			out = le.AppendUint16(out, e.id)
+			out = le.AppendUint16(out, e.typ)
+			out = le.AppendUint32(out, e.count)
+			out = le.AppendUint32(out, e.value)
+		}
+		next := uint32(0)
+		if k < len(ifds)-1 {
+			next = uint32(8 + (k+1)*size)
+		}
+		out = le.AppendUint32(out, next)
+	}
+	return append(out, make([]byte, 8*8*2)...)
+}
+
 func TestOpenErrors(t *testing.T) {
 	ctx := context.Background()
 	st := zarr.NewMemoryStore()

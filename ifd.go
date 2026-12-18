@@ -437,18 +437,20 @@ func (f *File) readAhead(ctx context.Context, off, n int64) ([]byte, error) {
 
 // addImage records an image and attaches it to its parent the way GDAL does: an
 // overview or mask belongs to the last image that is neither, and an overview's
-// mask to that image's overview of the same size.
+// mask to that image's overview of the same size. An overview or mask that can't
+// attach, such as a second mask or an overview with other bands, belongs to no
+// image, and Warnings says so.
 func (f *File) addImage(img *Image) {
 	img.index = len(f.images)
 	f.images = append(f.images, img)
-	if img.index == 0 {
+	if img.standalone() {
 		return
 	}
 	reduced := img.subfile&1 != 0
 	mask := img.subfile&4 != 0
 	base := f.images[0]
 	for i := img.index - 1; i >= 0; i-- {
-		if f.images[i].parent == nil {
+		if f.images[i].standalone() {
 			base = f.images[i]
 			break
 		}
@@ -477,7 +479,22 @@ func (f *File) addImage(img *Image) {
 			}
 		}
 	}
+	if img.parent == nil {
+		kind := "an overview"
+		switch {
+		case mask && reduced:
+			kind = "an overview's mask"
+		case mask:
+			kind = "a mask"
+		}
+		f.warnings = append(f.warnings, fmt.Sprintf("IFD at %d: %s, %dx%dx%d, belongs to no image", img.ifdOffset, kind, img.width, img.height, img.bands))
+	}
 }
+
+// standalone reports whether img is the first image in the chain or neither an
+// overview nor a mask by its NewSubfileType: an image of its own, which Images
+// lists and later overviews and masks attach to.
+func (img *Image) standalone() bool { return img.index == 0 || img.subfile&5 == 0 }
 
 // maxOverviews is GDAL's limit.
 const maxOverviews = 30
