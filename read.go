@@ -403,17 +403,23 @@ func (r *reader) copyBlock(ref blockRef, block []byte, w, h int) {
 	n := col1 - col0
 
 	if r.bit {
+		// The mask has one band, which the read may repeat: expand each row
+		// into its first copy and copy that to the others.
 		rowBytes := int(img.blockRowBytes())
+		slots := r.bandSlot[0]
 		for row := row0; row < row1; row++ {
 			src := block[(row-blockRow)*rowBytes:]
-			dst := out[outRow(0, row):]
-			for i := range n {
+			dst := out[outRow(slots[0], row):][:n]
+			for i := range dst {
 				bit := col0 - blockCol + i
 				if src[bit>>3]&(0x80>>(bit&7)) != 0 {
 					dst[i] = 255
 				} else {
 					dst[i] = 0
 				}
+			}
+			for _, slot := range slots[1:] {
+				copy(out[outRow(slot, row):], dst)
 			}
 		}
 		return
