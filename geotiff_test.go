@@ -559,7 +559,7 @@ func TestOpenFailsWhenAnIFDCannotBeRead(t *testing.T) {
 }
 
 // An overview or mask that can't attach belongs to no image, with a warning, and
-// the IFDs after it attach to the last image that is neither.
+// the IFDs after it attach to the main image.
 func TestUnattachedIFDIsNoBase(t *testing.T) {
 	ctx := context.Background()
 	// A COG's first overview made an overview's mask, with no overview to belong
@@ -701,6 +701,27 @@ func ifdChain(ifds [][4]uint32) []byte {
 		out = le.AppendUint32(out, next)
 	}
 	return append(out, make([]byte, 8*8*2)...)
+}
+
+// GDAL 3.12.2 attaches reduced images and masks to the first dataset even
+// when a second page precedes them in the IFD chain.
+func TestMultipageOverviewAndMask(t *testing.T) {
+	ctx := context.Background()
+	data := ifdChain([][4]uint32{{0, 8, 8, 1}, {2, 6, 6, 1}, {1, 4, 4, 1}, {4, 8, 8, 1}, {5, 4, 4, 1}})
+	f, err := geotiff.Open(ctx, memStore(t, "pages.tif", data), "pages.tif", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, pages := f.AllImages(), f.Images()
+	if len(all) != 5 || len(pages) != 2 || pages[0] != all[0] || pages[1] != all[1] {
+		t.Fatalf("got %d IFDs and %d standalone images", len(all), len(pages))
+	}
+	if got := f.Main().Overviews(); !slices.Equal(got, []*geotiff.Image{all[2]}) || f.Main().Mask() != all[3] || all[2].Mask() != all[4] {
+		t.Errorf("main has %d overviews, mask %v, overview mask %v", len(got), f.Main().Mask() != nil, all[2].Mask() != nil)
+	}
+	if len(pages[1].Overviews()) != 0 || pages[1].Mask() != nil || len(f.Warnings()) != 0 {
+		t.Errorf("second page has %d overviews, mask %v, warnings %q", len(pages[1].Overviews()), pages[1].Mask() != nil, f.Warnings())
+	}
 }
 
 func TestOpenErrors(t *testing.T) {
