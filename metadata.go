@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // MetadataItem is one Item in the GDAL_METADATA tag.
@@ -102,7 +103,8 @@ func parseGDALMetadata(text string) []MetadataItem {
 }
 
 // unescapeXML undoes the second level of escaping GDAL gives metadata values:
-// the five named entities and numeric character references.
+// the five named entities and numeric character references, whose code points it
+// writes as UTF-8, as GDAL does.
 func unescapeXML(s string) string {
 	if !strings.Contains(s, "&") {
 		return s
@@ -131,29 +133,29 @@ func unescapeXML(s string) string {
 		case strings.HasPrefix(rest, "&quot;"):
 			b.WriteByte('"')
 			i += 6
-		case strings.HasPrefix(rest, "&#x"):
+		case strings.HasPrefix(rest, "&#x") || strings.HasPrefix(rest, "&#X"):
 			j := i + 3
-			v := 0
+			var v int64
 			for j < len(s) && j < i+11 && isHex(s[j]) {
-				v = 16*v + hexVal(s[j])
+				v = 16*v + int64(hexVal(s[j]))
 				j++
 			}
 			if j < len(s) && s[j] == ';' {
 				j++
 			}
-			b.WriteByte(byte(v))
+			writeCodePoint(&b, v)
 			i = j
 		case strings.HasPrefix(rest, "&#"):
 			j := i + 2
-			v := 0
+			var v int64
 			for j < len(s) && j < i+12 && s[j] >= '0' && s[j] <= '9' {
-				v = 10*v + int(s[j]-'0')
+				v = 10*v + int64(s[j]-'0')
 				j++
 			}
 			if j < len(s) && s[j] == ';' {
 				j++
 			}
-			b.WriteByte(byte(v))
+			writeCodePoint(&b, v)
 			i = j
 		default:
 			// GDAL copies an unknown entity's '&' through.
@@ -162,6 +164,19 @@ func unescapeXML(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// writeCodePoint writes a numeric character reference's code point as UTF-8, as
+// GDAL does. GDAL writes nothing for 0 and U+FFFD for a value past U+10FFFF. A
+// surrogate, which GDAL writes as three bytes that are not UTF-8, is U+FFFD too.
+func writeCodePoint(b *strings.Builder, v int64) {
+	switch {
+	case v == 0:
+	case v > utf8.MaxRune || !utf8.ValidRune(rune(v)):
+		b.WriteRune(utf8.RuneError)
+	default:
+		b.WriteRune(rune(v))
+	}
 }
 
 func isHex(c byte) bool {
