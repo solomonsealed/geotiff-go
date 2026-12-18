@@ -17,6 +17,7 @@ var fuzzLimits = geotiff.Limits{
 	MaxIFDs:            64,
 	MaxTags:            256,
 	MaxTagBytes:        1 << 20,
+	MaxRequests:        256,
 	MaxBlockArrayBytes: 1 << 20,
 	MaxBlockBytes:      1 << 20,
 	MaxDecodedBytes:    1 << 22,
@@ -43,15 +44,23 @@ func seedFiles(f *testing.F) [][]byte {
 }
 
 // FuzzOpen is the tag parser and the IFD chain: Open and every accessor on any bytes.
+// Open never makes more requests than MaxRequests allows.
 func FuzzOpen(f *testing.F) {
 	for _, s := range seedFiles(f) {
 		f.Add(s)
 	}
+	// Eight IFDs with as many tags as fuzzLimits allow, their values past the
+	// prefix: a request for each value would make about 2000.
+	f.Add(manyValues(8, fuzzLimits.MaxTags, func(int) uint32 { return 60000 }))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		ctx := context.Background()
-		st := zarr.NewMemoryStore()
-		st.Set(ctx, "f", data)
+		mem := zarr.NewMemoryStore()
+		mem.Set(ctx, "f", data)
+		st := &countingStore{Store: mem}
 		file, err := geotiff.Open(ctx, st, "f", &geotiff.Options{PrefixSize: 1 << 12, Limits: fuzzLimits})
+		if n := st.count(); n > fuzzLimits.MaxRequests {
+			t.Fatalf("Open made %d requests, past %d (error %v)", n, fuzzLimits.MaxRequests, err)
+		}
 		if err != nil {
 			return
 		}

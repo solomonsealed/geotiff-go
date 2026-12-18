@@ -59,8 +59,10 @@ nd, err := img.Read(ctx, geotiff.Window{Col: 1024, Row: 2048, Width: 512, Height
 ```
 
 `Open` makes one ranged request of 16 KiB, which holds every IFD of a file with
-GDAL's layout. Other files take more. A read then fetches the tile offset and size
-arrays once, and only the tiles it touches, merging nearby ones into one request.
+GDAL's layout. Other files take more: `Open` fetches an IFD's nearby tag values in
+one request, and stops at `Limits.MaxRequests`, 4096 by default. A read then fetches
+the tile offset and size arrays once, and only the tiles it touches, merging nearby
+ones into one request.
 
 A Worker may read URLs its users give it, so a malformed file gets an error, never a
 panic or an allocation past `Options.Limits`. In WebAssembly the default limits fit a

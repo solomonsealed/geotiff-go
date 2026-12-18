@@ -1,11 +1,13 @@
 package geotiff
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	zarr "github.com/solomonsealed/zarr-go"
@@ -304,6 +306,7 @@ func (f *File) readIFD(ctx context.Context, off int64) ([]Tag, int64, error) {
 
 	tags := make([]Tag, 0, n)
 	seenTags := make(map[uint16]bool, n)
+	var values []tagValue
 	for i := range n {
 		e := body[i*entrySize:]
 		t := Tag{ID: f.order.Uint16(e), Type: f.order.Uint16(e[2:]), order: f.order}
@@ -355,15 +358,60 @@ func (f *File) readIFD(ctx context.Context, off int64) ([]Tag, int64, error) {
 			if f.tagBytes > f.opts.Limits.MaxTagBytes {
 				return nil, 0, fmt.Errorf("%w: more than %d bytes of tag values", ErrLimit, f.opts.Limits.MaxTagBytes)
 			}
-			data, err := f.fetch(ctx, t.Offset, total)
-			if err != nil {
-				return nil, 0, fmt.Errorf("tag %d: %w", t.ID, err)
-			}
-			t.data = data
+			values = append(values, tagValue{len(tags), t.Offset, total})
 		}
 		tags = append(tags, t)
 	}
+	if err := f.readValues(ctx, tags, values); err != nil {
+		return nil, 0, err
+	}
 	return tags, next, nil
+}
+
+// tagValue is the value of tags[tag], n bytes at off.
+type tagValue struct {
+	tag    int
+	off, n int64
+}
+
+// valueGap is the most bytes between two tag values that Open reads to fetch
+// both in one request, as a read merges nearby tiles. The bytes between count
+// against Limits.MaxTagBytes, so a file can't make Open read much more than its
+// values: two values whose gap would go past that limit take two requests.
+const valueGap = 4 << 10
+
+// readValues reads the values of an IFD's tags, merging those outside what Open
+// has fetched into as few requests as valueGap allows.
+func (f *File) readValues(ctx context.Context, tags []Tag, values []tagValue) error {
+	values = slices.DeleteFunc(values, func(v tagValue) bool {
+		data, ok := f.cached(v.off, v.n)
+		if ok {
+			tags[v.tag].data = data
+		}
+		return ok
+	})
+	slices.SortFunc(values, func(a, b tagValue) int { return cmp.Compare(a.off, b.off) })
+	for i := 0; i < len(values); {
+		start, end := values[i].off, values[i].off+values[i].n
+		j := i + 1
+		for ; j < len(values); j++ {
+			gap := max(values[j].off-end, 0)
+			if gap > valueGap || f.tagBytes+gap > f.opts.Limits.MaxTagBytes {
+				break
+			}
+			f.tagBytes += gap
+			end = max(end, values[j].off+values[j].n)
+		}
+		data, err := f.fetch(ctx, start, end-start)
+		if err != nil {
+			return fmt.Errorf("tag %d: %w", tags[values[i].tag].ID, err)
+		}
+		for _, v := range values[i:j] {
+			tags[v.tag].data = data[v.off-start : v.off-start+v.n]
+		}
+		i = j
+	}
+	return nil
 }
 
 // readAhead reads n bytes at off, also fetching what follows if that is outside
