@@ -311,7 +311,7 @@ plan:
 					continue
 				}
 				// A range that would start before the file, or whose end
-				// overflows, is left for the check to read.
+				// overflows, is left for the check, which finds it missing.
 				if c.leader && off >= 4 {
 					spans = append(spans, span{off - 4, off})
 				}
@@ -390,7 +390,14 @@ func (c *fullChecker) band(name string, img *geotiff.Image, maskInterleaved bool
 				if c.orderMajor && off < last {
 					c.r.Errors = append(c.r.Errors, fmt.Sprintf("%s: offset of block (%d, %d) is smaller than previous block", name, x, y))
 				}
+				// A leader that would start before the file, or a trailer whose
+				// end overflows, is missing. It isn't asked for: its range would
+				// wrap to a negative offset or end, and a store takes a negative
+				// offset as a suffix.
 				if c.leader {
+					if off < 4 {
+						return fmt.Errorf("%w: no leader for block (%d, %d)", ErrNotGeoTIFF, x, y)
+					}
 					b, ok, err := c.get(off-4, 4)
 					if err != nil {
 						return err
@@ -403,6 +410,9 @@ func (c *fullChecker) band(name string, img *geotiff.Image, maskInterleaved bool
 					}
 				}
 				if c.trailer && count >= 4 {
+					if count > math.MaxInt64-4-off {
+						return fmt.Errorf("%w: no trailer for block (%d, %d)", ErrNotGeoTIFF, x, y)
+					}
 					b, ok, err := c.get(off+count-4, 8)
 					if err != nil {
 						return err
