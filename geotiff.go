@@ -67,8 +67,12 @@ type Limits struct {
 	MaxTags int
 	// MaxTagBytes is the most bytes of tag values a file may hold, leaving
 	// out the block offset and byte count arrays. The default is 64 MiB, or
-	// 4 MiB in WebAssembly.
+	// 4 MiB in WebAssembly. The bytes Open reads between two values to fetch
+	// them in one request count too.
 	MaxTagBytes int64
+	// MaxRequests is the most requests Open may make of the store. The
+	// default is 4096. A file with GDAL's COG layout takes one.
+	MaxRequests int
 	// MaxBlockArrayBytes is the most memory the block offsets and byte counts
 	// of one image may take, at 16 bytes per block. The default is 256 MiB,
 	// which is 16 million tiles, or 16 MiB in WebAssembly, which is a million.
@@ -97,6 +101,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxTagBytes <= 0 {
 		l.MaxTagBytes = pick(64<<20, 4<<20)
+	}
+	if l.MaxRequests <= 0 {
+		l.MaxRequests = 4096
 	}
 	if l.MaxBlockArrayBytes <= 0 {
 		l.MaxBlockArrayBytes = pick(256<<20, 16<<20)
@@ -168,9 +175,12 @@ type segment struct {
 //
 // As in GDAL, only the first IFD has to be valid. A later IFD that is broken,
 // lies past the end of the file or repeats an earlier one ends the chain, and
-// Warnings says so. A read that fails is an error wherever it is.
+// Warnings says so. A read that fails is an error wherever it is, and so is
+// needing more requests than Limits.MaxRequests.
 func Open(ctx context.Context, st zarr.Store, key string, opts *Options) (*File, error) {
-	f := &File{store: st, key: key, opts: opts.withDefaults()}
+	f := &File{key: key, opts: opts.withDefaults()}
+	b := &budget{Store: st, limit: f.opts.Limits.MaxRequests}
+	f.store = b
 	prefix, err := f.fetchUpTo(ctx, 0, int64(f.opts.PrefixSize), 8)
 	if err != nil {
 		return nil, err
@@ -180,12 +190,38 @@ func Open(ctx context.Context, st zarr.Store, key string, opts *Options) (*File,
 		return nil, err
 	}
 	f.parseGhost(prefix)
-	if err := f.readChain(ctx); err != nil {
+	err = f.readChain(ctx)
+	// A refused request fails Open even where it only ended the chain.
+	if b.err != nil {
+		return nil, b.err
+	}
+	if err != nil {
 		return nil, err
 	}
-	// Only the prefix stays: it may also hold the block arrays.
+	// Reads are not counted. Only the prefix stays: it may also hold the
+	// block arrays.
+	f.store = st
 	f.segments = f.segments[:1]
 	return f, nil
+}
+
+// budget is the store Open reads through: it refuses requests past
+// Limits.MaxRequests with ErrLimit.
+type budget struct {
+	zarr.Store
+	limit, made int
+	err         error
+}
+
+func (b *budget) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	if b.made >= b.limit {
+		if b.err == nil {
+			b.err = fmt.Errorf("%w: opening %q takes more than %d requests", ErrLimit, key, b.limit)
+		}
+		return nil, false, b.err
+	}
+	b.made++
+	return b.Store.Get(ctx, key, r)
 }
 
 // Key returns the key the file was opened from.
@@ -267,10 +303,8 @@ func (f *File) fetch(ctx context.Context, off, n int64) ([]byte, error) {
 	if n == 0 {
 		return nil, nil
 	}
-	for _, s := range f.segments {
-		if off >= s.off && off+n <= s.off+int64(len(s.data)) {
-			return s.data[off-s.off : off-s.off+n], nil
-		}
+	if data, ok := f.cached(off, n); ok {
+		return data, nil
 	}
 	data, ok, err := f.store.Get(ctx, f.key, zarr.ByteRange{Offset: off, Length: n})
 	if err != nil {
@@ -283,6 +317,16 @@ func (f *File) fetch(ctx context.Context, off, n int64) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %d bytes at %d of %q, wanted %d", ErrCorrupt, len(data), off, f.key, n)
 	}
 	return data, nil
+}
+
+// cached returns the n bytes at off if Open has fetched them already.
+func (f *File) cached(off, n int64) ([]byte, bool) {
+	for _, s := range f.segments {
+		if off >= s.off && off+n <= s.off+int64(len(s.data)) {
+			return s.data[off-s.off : off-s.off+n], true
+		}
+	}
+	return nil, false
 }
 
 func (f *File) parseHeader(b []byte) error {

@@ -544,6 +544,135 @@ func classicIFD(entries [][3]uint32, types map[int]uint16, tail []byte) []byte {
 	return append(out, tail...)
 }
 
+// manyValues builds a classic TIFF, little-endian, of 70,000 bytes with a chain of
+// IFDs from offset 8, one after the other. Each has n tags: a 1 x 1 strip and then
+// tags 45004 and up, each a 5-byte value (one more than fits in the entry) at the
+// offset value gives.
+func manyValues(ifds, n int, value func(i int) uint32) []byte {
+	le := binary.LittleEndian
+	file := make([]byte, 70000)
+	size := 2 + 12*n + 4
+	for i := 8 + ifds*size; i < len(file); i++ {
+		file[i] = byte(i % 251)
+	}
+	copy(file, "II")
+	le.PutUint16(file[2:], 42)
+	le.PutUint32(file[4:], 8)
+	for k := range ifds {
+		off := 8 + k*size
+		le.PutUint16(file[off:], uint16(n))
+		entry := func(i int, id, typ uint16, count, value uint32) {
+			e := file[off+2+12*i:]
+			le.PutUint16(e, id)
+			le.PutUint16(e[2:], typ)
+			le.PutUint32(e[4:], count)
+			le.PutUint32(e[8:], value)
+		}
+		entry(0, 256, 3, 1, 1)     // ImageWidth
+		entry(1, 257, 3, 1, 1)     // ImageLength
+		entry(2, 273, 4, 1, 60000) // StripOffsets
+		entry(3, 279, 4, 1, 1)     // StripByteCounts
+		for i := 4; i < n; i++ {
+			entry(i, uint16(45000+i), 1, 5, value(i))
+		}
+		if k < ifds-1 {
+			le.PutUint32(file[off+size-4:], uint32(off+size))
+		}
+	}
+	return file
+}
+
+// Open fetches the tag values of an IFD outside what it has read in merged
+// requests, not one each, and merges only values at most 4 KiB apart, so a file
+// can't make it read much more than its values.
+func TestOpenMergesTagValues(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		n      int
+		value  func(i int) uint32
+		limits geotiff.Limits
+		// Requests: the prefix, then the rest of the IFD if it is longer, and
+		// the values.
+		requests int
+	}{
+		// 4096 tags, MaxTags' default, whose values all lie at one offset past
+		// the prefix and the IFD. Open made a request for each, 4095 in all.
+		{"one offset", 4096, func(int) uint32 { return 60000 }, geotiff.Limits{}, 4},
+		// A byte between values, as libtiff leaves to keep them at even offsets.
+		{"adjacent", 1000, func(i int) uint32 { return uint32(20000 + 6*i) }, geotiff.Limits{}, 2},
+		{"4 KiB apart", 14, func(i int) uint32 { return uint32(20000 + (4<<10+5)*(i-4)) }, geotiff.Limits{}, 2},
+		{"farther apart", 14, func(i int) uint32 { return uint32(20000 + (4<<10+6)*(i-4)) }, geotiff.Limits{}, 11},
+		// Reading the 3995 bytes between two values would go past MaxTagBytes.
+		{"gap past MaxTagBytes", 6, func(i int) uint32 { return uint32(20000 + 4000*(i-4)) }, geotiff.Limits{MaxTagBytes: 1000}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := manyValues(1, tc.n, tc.value)
+			st := &countingStore{Store: memStore(t, "f", file)}
+			f, err := geotiff.Open(ctx, st, "f", &geotiff.Options{Limits: tc.limits})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("a %d-byte file with one IFD: Open made %d requests (warnings: %d)", len(file), st.count(), len(f.Warnings()))
+			if st.count() != tc.requests {
+				t.Errorf("Open made %d requests, want %d", st.count(), tc.requests)
+			}
+			tags := f.Main().Tags()
+			if len(tags) != tc.n {
+				t.Fatalf("%d tags, want %d", len(tags), tc.n)
+			}
+			for i, tag := range tags[4:] {
+				off := tc.value(i + 4)
+				if !bytes.Equal(tag.Bytes(), file[off:off+5]) {
+					t.Fatalf("tag %d is %v, want %v", tag.ID, tag.Bytes(), file[off:off+5])
+				}
+			}
+		})
+	}
+}
+
+// Open stops at Limits.MaxRequests with ErrLimit, also where the request it
+// refuses would only have ended the chain.
+func TestOpenRequestBudget(t *testing.T) {
+	ctx := context.Background()
+	data, _ := testCOG(t)
+	// A short prefix leaves each IFD to requests of its own.
+	opts := &geotiff.Options{PrefixSize: 64}
+	st := &countingStore{Store: memStore(t, "a.tif", data)}
+	f, err := geotiff.Open(ctx, st, "a.tif", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := st.count()
+	if len(f.AllImages()) < 2 || n < 3 {
+		t.Fatalf("%d IFDs in %d requests", len(f.AllImages()), n)
+	}
+	opts.Limits.MaxRequests = n
+	if _, err := geotiff.Open(ctx, st, "a.tif", opts); err != nil {
+		t.Errorf("%d requests allowed: %v", n, err)
+	}
+	for _, limit := range []int{n - 1, 1} {
+		st.reset()
+		opts.Limits.MaxRequests = limit
+		f, err := geotiff.Open(ctx, st, "a.tif", opts)
+		if !errors.Is(err, geotiff.ErrLimit) {
+			t.Errorf("%d requests allowed: error %v", limit, err)
+			if f != nil {
+				t.Errorf("opened %d IFDs, warnings %q", len(f.AllImages()), f.Warnings())
+			}
+		}
+		if st.count() != limit {
+			t.Errorf("%d requests allowed: made %d", limit, st.count())
+		}
+	}
+
+	// One request a value, past the budget.
+	file := manyValues(1, 14, func(i int) uint32 { return uint32(20000 + 5000*(i-4)) })
+	if _, err := geotiff.Open(ctx, memStore(t, "f", file), "f", &geotiff.Options{Limits: geotiff.Limits{MaxRequests: 5}}); !errors.Is(err, geotiff.ErrLimit) {
+		t.Errorf("ten values apart with five requests allowed: %v", err)
+	}
+}
+
 // A malicious file must get an error from a limit, not an allocation.
 func TestLimits(t *testing.T) {
 	ctx := context.Background()
