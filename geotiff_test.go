@@ -22,6 +22,7 @@ import (
 
 	geotiff "github.com/solomonsealed/geotiff-go"
 	"github.com/solomonsealed/geotiff-go/cog"
+	"github.com/solomonsealed/geotiff-go/geokeys"
 	zarr "github.com/solomonsealed/zarr-go"
 	"github.com/solomonsealed/zarr-go/httpstore"
 )
@@ -744,6 +745,46 @@ func TestOpenErrors(t *testing.T) {
 		st.Set(ctx, name, data)
 		if _, err := geotiff.Open(ctx, st, name, nil); err == nil {
 			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+// AREA_OR_POINT is an item only of a file that has GTRasterTypeGeoKey, as in
+// GDAL: GDAL 3.12.2 reports none for a directory without the key, Point for
+// RasterPixelIsPoint and Area for every other value.
+func TestAreaOrPointNeedsTheRasterTypeKey(t *testing.T) {
+	ctx := context.Background()
+	le := binary.LittleEndian
+	for name, c := range map[string]struct {
+		keys []uint16 // after GTModelType
+		want string
+	}{
+		"no raster type":      {nil, ""},
+		"pixel is area":       {[]uint16{geokeys.GTRasterType, 0, 1, geokeys.RasterPixelIsArea}, "Area"},
+		"pixel is point":      {[]uint16{geokeys.GTRasterType, 0, 1, geokeys.RasterPixelIsPoint}, "Point"},
+		"another raster type": {[]uint16{geokeys.GTRasterType, 0, 1, 3}, "Area"},
+	} {
+		dir := append([]uint16{1, 1, 0, uint16(1 + len(c.keys)/4), geokeys.GTModelType, 0, 1, geokeys.ModelGeographic}, c.keys...)
+		const dirAt = 8 + 2 + 6*12 + 4
+		var tail []byte
+		for _, v := range dir {
+			tail = le.AppendUint16(tail, v)
+		}
+		tail = append(tail, 0x7f) // the pixel
+		file := classicIFD([][3]uint32{
+			{256, 1, 1}, {257, 1, 1}, {258, 1, 8}, {273, 1, uint32(dirAt + 2*len(dir))}, {279, 1, 1},
+			{34735, uint32(len(dir)), dirAt},
+		}, map[int]uint16{5: 3}, tail)
+		f, err := geotiff.Open(ctx, memStore(t, "a", file), "a", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		img := f.Main()
+		if img.GeoKeys() == nil {
+			t.Fatalf("%s: no GeoKey directory", name)
+		}
+		if got, ok := img.Metadata("")["AREA_OR_POINT"]; got != c.want || ok != (c.want != "") {
+			t.Errorf("%s: AREA_OR_POINT=%q, %v; want %q", name, got, ok, c.want)
 		}
 	}
 }

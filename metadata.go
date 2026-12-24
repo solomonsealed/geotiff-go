@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/solomonsealed/geotiff-go/geokeys"
 )
 
 // MetadataItem is one Item in the GDAL_METADATA tag.
@@ -222,8 +224,9 @@ var baselineTextTags = []struct {
 }
 
 // Metadata returns the dataset metadata GDAL reports for a domain ("" for the
-// default one). The default domain also holds AREA_OR_POINT and the baseline
-// tags GDAL shows as items, such as TIFFTAG_SOFTWARE.
+// default one). The default domain also holds AREA_OR_POINT, if the file has
+// GTRasterTypeGeoKey, and the baseline tags GDAL shows as items, such as
+// TIFFTAG_SOFTWARE.
 func (img *Image) Metadata(domain string) map[string]string {
 	out := map[string]string{}
 	if domain == "" {
@@ -256,7 +259,9 @@ func (img *Image) Metadata(domain string) map[string]string {
 				out["TIFFTAG_RESOLUTIONUNIT"] = name
 			}
 		}
-		if img.Base() == img && img.GeoKeys() != nil {
+		// GDAL reports the item only for a file that has the raster type key,
+		// and reports Area for every value of it but PixelIsPoint.
+		if _, ok := img.GeoKeys().Short(geokeys.GTRasterType); ok && img.Base() == img {
 			if img.PixelIsPoint() {
 				out["AREA_OR_POINT"] = "Point"
 			} else {
