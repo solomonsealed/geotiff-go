@@ -15,9 +15,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -300,8 +302,9 @@ func printInfo(w io.Writer, info fileInfo) {
 		for _, k := range ii.GeoKeys {
 			fmt.Fprintf(w, "  %s\n", k)
 		}
-		for k, v := range ii.Metadata {
-			fmt.Fprintf(w, "  %s=%s\n", k, v)
+		// By name: a map's own order changes from run to run.
+		for _, k := range slices.Sorted(maps.Keys(ii.Metadata)) {
+			fmt.Fprintf(w, "  %s=%s\n", k, ii.Metadata[k])
 		}
 	}
 	for _, s := range info.Warnings {
