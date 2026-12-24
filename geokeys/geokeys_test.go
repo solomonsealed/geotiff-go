@@ -2,6 +2,7 @@ package geokeys
 
 import (
 	"errors"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -77,6 +78,56 @@ func TestParseRefusesBadDirectories(t *testing.T) {
 	}
 }
 
+// Keys that all refer to the same values are refused: each key copies its
+// values, so 16384 keys of 65535 doubles made 8.6 GB out of 650 KB of tags.
+func TestParseRefusesKeysThatShareValues(t *testing.T) {
+	const keys, count = 2048, 2048
+	doubleKeys := []uint16{1, 1, 0, keys}
+	for range keys {
+		doubleKeys = append(doubleKeys, ProjStdParallel1, TagDoubles, count, 0)
+	}
+	// The same without the doubles tag: every key holds the directory's own values.
+	shortKeys := []uint16{1, 1, 0, keys}
+	for range keys {
+		shortKeys = append(shortKeys, 5000, TagDirectory, count, 0)
+	}
+	for name, c := range map[string]struct {
+		dir     []uint16
+		doubles []float64
+	}{
+		"doubles": {doubleKeys, make([]float64, count)},
+		"shorts":  {shortKeys, nil},
+	} {
+		var err error
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err = Parse(c.dir, c.doubles, "")
+		runtime.ReadMemStats(&after)
+		input := uint64(2*len(c.dir) + 8*len(c.doubles))
+		if n := after.TotalAlloc - before.TotalAlloc; err == nil || n > 16*input {
+			t.Errorf("%s: %v, %d bytes allocated for %d bytes of tags", name, err, n, input)
+		}
+	}
+
+	// Keys of one value may share it, and keys with values of their own may
+	// fill the tag.
+	d, err := Parse([]uint16{1, 1, 0, 4,
+		ProjFalseEasting, TagDoubles, 1, 0,
+		ProjFalseNorthing, TagDoubles, 1, 0,
+		ProjStdParallel1, TagDoubles, 2, 1,
+		5000, TagDirectory, 4, 0,
+	}, []float64{0, 40, 50}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := d.Double(ProjFalseNorthing); !ok || v != 0 {
+		t.Errorf("shared value: %v, %v", v, ok)
+	}
+	if k, _ := d.Get(ProjStdParallel1); !slices.Equal(k.Doubles, []float64{40, 50}) {
+		t.Errorf("own values: %v", k.Doubles)
+	}
+}
+
 func TestRoundTrip(t *testing.T) {
 	d := &Directory{Version: 1, Revision: 1, Keys: []Key{
 		{ID: ProjectedCRS, Short: []uint16{UserDefined}},
@@ -130,13 +181,22 @@ func TestNames(t *testing.T) {
 
 func FuzzParse(f *testing.F) {
 	f.Add([]byte{1, 0, 1, 0, 0, 0, 1, 0, 0, 4, 0, 0, 1, 0, 1, 0}, []byte{0, 0, 0, 0, 0, 0, 0, 0}, "a|b|")
+	// Two keys that hold the same three doubles.
+	f.Add([]byte{1, 0, 1, 0, 0, 0, 2, 0, 26, 12, 0xb0, 0x87, 3, 0, 0, 0, 27, 12, 0xb0, 0x87, 3, 0, 0, 0}, make([]byte, 24), "")
 	f.Fuzz(func(t *testing.T, dirBytes, doubleBytes []byte, ascii string) {
 		dir := make([]uint16, len(dirBytes)/2)
 		for i := range dir {
 			dir[i] = uint16(dirBytes[2*i]) | uint16(dirBytes[2*i+1])<<8
 		}
 		doubles := make([]float64, len(doubleBytes)/8)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
 		d, err := Parse(dir, doubles, ascii)
+		runtime.ReadMemStats(&after)
+		// A key is 8 bytes of directory and about 100 of Key.
+		if n, input := after.TotalAlloc-before.TotalAlloc, uint64(len(dirBytes)+len(doubleBytes)); n > 32*input+1<<16 {
+			t.Fatalf("Parse allocated %d bytes for %d bytes of tags", n, input)
+		}
 		if err != nil {
 			return
 		}
