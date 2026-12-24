@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -45,7 +46,7 @@ func makeFile(t *testing.T) string {
 		Width: 600, Height: 400, Bands: 1, DataType: "uint16", BlockSize: 256,
 		EPSG: 32610, Transform: [6]float64{500000, 10, 0, 4000000, 0, -10}, NoData: 9,
 		Overviews: cog.Overviews{Resampling: cog.Nearest},
-		Metadata:  map[string]string{"SOURCE": "test"},
+		Metadata:  map[string]string{"SOURCE": "test", "CAMPAIGN": "2026", "STATION": "a"},
 	}
 	if err := cog.Write(context.Background(), cog.NewFileOutput(f), spec, grid{600, 400}); err != nil {
 		t.Fatal(err)
@@ -64,6 +65,15 @@ func TestInfo(t *testing.T) {
 			t.Errorf("no %q in:\n%s", want, out.String())
 		}
 	}
+	// The metadata items come in order of name.
+	at := -1
+	for _, item := range []string{"  AREA_OR_POINT=Area\n", "  CAMPAIGN=2026\n", "  SOURCE=test\n", "  STATION=a\n"} {
+		i := strings.Index(out.String(), item)
+		if i <= at {
+			t.Errorf("%q at %d, after the item before it at %d, in:\n%s", item, i, at, out.String())
+		}
+		at = i
+	}
 	out.Reset()
 	if err := runInfo(context.Background(), []string{"-json", path}, &out); err != nil {
 		t.Fatal(err)
@@ -77,6 +87,32 @@ func TestInfo(t *testing.T) {
 	}
 	if err := runInfo(context.Background(), nil, &out); err == nil {
 		t.Error("no error without a file")
+	}
+}
+
+// The text form lists an image's metadata items by name. It used to list them
+// in map order, so two runs on one file printed different text.
+func TestInfoListsMetadataByName(t *testing.T) {
+	info := fileInfo{
+		ByteOrder: "LittleEndian",
+		Images: []imageInfo{{
+			Role: "image", Width: 1, Height: 1, Bands: 1, DataType: "uint8",
+			Layout: "tiles", BlockWidth: 16, BlockHeight: 16, Interleave: "pixel",
+			Compression: "NONE", Metadata: map[string]string{},
+		}},
+	}
+	var want strings.Builder
+	for i := range 16 {
+		k := fmt.Sprintf("KEY_%02d", i)
+		info.Images[0].Metadata[k] = "v"
+		fmt.Fprintf(&want, "  %s=v\n", k)
+	}
+	for range 20 {
+		var out bytes.Buffer
+		printInfo(&out, info)
+		if !strings.HasSuffix(out.String(), want.String()) {
+			t.Fatalf("metadata not in order of name:\n%s", out.String())
+		}
 	}
 }
 
