@@ -789,6 +789,48 @@ func TestAreaOrPointNeedsTheRasterTypeKey(t *testing.T) {
 	}
 }
 
+// GeoKeys that all refer to the same values don't multiply them. Open reads the
+// two tags, which are far below the limits, and the image's first GeoKey call
+// used to copy the doubles once per key: 8.6 GB for 16384 keys of 65535 values.
+func TestSharedGeoKeyValuesDontAllocate(t *testing.T) {
+	ctx := context.Background()
+	const keys, count = 2048, 2048
+	le := binary.LittleEndian
+	const dirAt = 8 + 2 + 7*12 + 4
+	const doublesAt = dirAt + 2*(4+4*keys)
+	const pixelAt = doublesAt + 8*count
+	tail := le.AppendUint16(nil, 1)
+	for _, v := range []uint16{1, 0, keys} {
+		tail = le.AppendUint16(tail, v)
+	}
+	for range keys {
+		for _, v := range []uint16{geokeys.ProjStdParallel1, geokeys.TagDoubles, count, 0} {
+			tail = le.AppendUint16(tail, v)
+		}
+	}
+	tail = append(tail, make([]byte, 8*count+1)...)
+	file := classicIFD([][3]uint32{
+		{256, 1, 1}, {257, 1, 1}, {258, 1, 8}, {273, 1, pixelAt}, {279, 1, 1},
+		{34735, 4 + 4*keys, dirAt}, {34736, count, doublesAt},
+	}, map[int]uint16{5: 3, 6: 12}, tail)
+
+	f, err := geotiff.Open(ctx, memStore(t, "a", file), "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := f.Main()
+	var dir *geokeys.Directory
+	got := allocated(func() {
+		dir = img.GeoKeys()
+		img.EPSG()
+		img.Transform()
+		img.Metadata("")
+	})
+	if dir != nil || got > 1<<20 {
+		t.Errorf("a %d-byte file whose %d keys share %d doubles: directory %v, %d bytes allocated", len(file), keys, count, dir != nil, got)
+	}
+}
+
 // classicIFD builds a classic TIFF, little-endian, with one IFD at offset 8.
 func classicIFD(entries [][3]uint32, types map[int]uint16, tail []byte) []byte {
 	le := binary.LittleEndian
