@@ -3,7 +3,7 @@ module github.com/solomonsealed/geotiff-go/examples/worker
 go 1.26
 
 require (
-	github.com/solomonsealed/geotiff-go v0.1.2
+	github.com/solomonsealed/geotiff-go v0.1.3
 	github.com/solomonsealed/icechunk-go v0.1.0
 	github.com/solomonsealed/zarr-go v0.3.0
 )
