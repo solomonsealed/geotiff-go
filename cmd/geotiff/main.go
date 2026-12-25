@@ -430,18 +430,22 @@ func runRead(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "shape %v, %s\n", nd.Shape, nd.DataType.Name)
-	w := stdout
-	if *outName != "" {
-		out, err := os.Create(*outName)
-		if err != nil {
-			return err
-		}
-		defer out.Close()
-		w = out
+	if *outName == "" {
+		_, err = stdout.Write(nd.Data)
+		return err
 	}
-	_, err = w.Write(nd.Data)
-	return err
+	out, err := createFile(*outName)
+	if err != nil {
+		return err
+	}
+	// A network file system may report only at the close that the disk is full.
+	_, err = out.Write(nd.Data)
+	return errors.Join(err, out.Close())
 }
+
+// createFile makes the file that read -o writes. A test replaces it, to have a file
+// whose close fails.
+var createFile = func(name string) (io.WriteCloser, error) { return os.Create(name) }
 
 func runTranslate(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("translate", flag.ContinueOnError)

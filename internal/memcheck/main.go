@@ -251,7 +251,9 @@ func main() {
 			}
 			size = fi.Size()
 		}
-		f.Close()
+		if err := f.Close(); err != nil {
+			fatal(err)
+		}
 	} else {
 		out := &partOutput{part1: make([]byte, 0, partSize), part: make([]byte, 0, partSize), hash: sha256.New()}
 		if err := cog.Write(ctx, out, spec, src); err != nil {
