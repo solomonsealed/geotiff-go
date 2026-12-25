@@ -195,11 +195,10 @@ type Directory struct {
 const maxKeys = 1 << 14
 
 // Parse reads a directory from the values of its three tags. A key that refers
-// to values outside the tags is an error, as a truncated directory is. So is a
-// directory whose keys together hold more values than its tags do, which takes
-// many keys that refer to the same values: a writer has no reason to do that,
-// and each key gets its own copy. Keys of one value may share it. ascii is taken
-// as stored, with "|" separating strings.
+// to values outside the tags is an error, as a truncated directory is. Keys may
+// share values, but together they hold at most as many shorts or doubles as the
+// tag does, or four times its text, plus one for each key. A directory past that
+// is an error too. ascii is taken as stored, with "|" separating strings.
 func Parse(dir []uint16, doubles []float64, ascii string) (*Directory, error) {
 	if len(dir) < 4 {
 		return nil, errors.New("geokeys: directory has fewer than 4 values")
@@ -210,9 +209,10 @@ func Parse(dir []uint16, doubles []float64, ascii string) (*Directory, error) {
 		return nil, fmt.Errorf("geokeys: %d keys in a directory of %d values", n, len(dir))
 	}
 	d.Keys = make([]Key, 0, n)
-	// What the keys may still copy. Without it 16384 keys that each refer to
-	// the same 65535 doubles make 8.6 GB out of a file of 650 KB.
-	shorts, floats := len(dir)+n, len(doubles)+n
+	// What the keys may still hold. Without it 16384 keys that each refer to
+	// the same 65535 doubles make 8.6 GB out of a file of 650 KB. The four
+	// citation keys may share one string.
+	shorts, floats, chars := len(dir)+n, len(doubles)+n, 4*len(ascii)+n
 	for i := range n {
 		e := dir[4+4*i : 8+4*i]
 		id, loc, count, val := e[0], e[1], int(e[2]), int(e[3])
@@ -240,6 +240,10 @@ func Parse(dir []uint16, doubles []float64, ascii string) (*Directory, error) {
 		case TagASCII:
 			if val+count > len(ascii) {
 				return nil, fmt.Errorf("geokeys: key %d is outside the ASCII values", id)
+			}
+			// Parse copies no text, but printing or encoding the keys does.
+			if chars -= count; chars < 0 {
+				return nil, fmt.Errorf("geokeys: the keys hold more than four times the %d ASCII values", len(ascii))
 			}
 			// One "|" or NUL ends the value; GDAL's own citations can hold more.
 			k.ASCII = ascii[val : val+count]

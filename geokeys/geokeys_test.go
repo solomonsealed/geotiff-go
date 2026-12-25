@@ -4,6 +4,7 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -91,19 +92,26 @@ func TestParseRefusesKeysThatShareValues(t *testing.T) {
 	for range keys {
 		shortKeys = append(shortKeys, 5000, TagDirectory, count, 0)
 	}
+	// Text isn't copied by Parse, but it is by whatever prints or encodes the keys.
+	textKeys := []uint16{1, 1, 0, keys}
+	for range keys {
+		textKeys = append(textKeys, GTCitation, TagASCII, count, 0)
+	}
 	for name, c := range map[string]struct {
 		dir     []uint16
 		doubles []float64
+		ascii   string
 	}{
-		"doubles": {doubleKeys, make([]float64, count)},
-		"shorts":  {shortKeys, nil},
+		"doubles": {doubleKeys, make([]float64, count), ""},
+		"shorts":  {shortKeys, nil, ""},
+		"ascii":   {textKeys, nil, strings.Repeat("a", count)},
 	} {
 		var err error
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		_, err = Parse(c.dir, c.doubles, "")
+		_, err = Parse(c.dir, c.doubles, c.ascii)
 		runtime.ReadMemStats(&after)
-		input := uint64(2*len(c.dir) + 8*len(c.doubles))
+		input := uint64(2*len(c.dir) + 8*len(c.doubles) + len(c.ascii))
 		if n := after.TotalAlloc - before.TotalAlloc; err == nil || n > 16*input {
 			t.Errorf("%s: %v, %d bytes allocated for %d bytes of tags", name, err, n, input)
 		}
@@ -183,6 +191,13 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte{1, 0, 1, 0, 0, 0, 1, 0, 0, 4, 0, 0, 1, 0, 1, 0}, []byte{0, 0, 0, 0, 0, 0, 0, 0}, "a|b|")
 	// Two keys that hold the same three doubles.
 	f.Add([]byte{1, 0, 1, 0, 0, 0, 2, 0, 26, 12, 0xb0, 0x87, 3, 0, 0, 0, 27, 12, 0xb0, 0x87, 3, 0, 0, 0}, make([]byte, 24), "")
+	// 512 keys that hold the same 512 doubles: enough to fail the check below
+	// if Parse copied them all.
+	many := []byte{1, 0, 1, 0, 0, 0, 0, 2}
+	for range 512 {
+		many = append(many, 6, 12, 0xb0, 0x87, 0, 2, 0, 0)
+	}
+	f.Add(many, make([]byte, 8*512), "")
 	f.Fuzz(func(t *testing.T, dirBytes, doubleBytes []byte, ascii string) {
 		dir := make([]uint16, len(dirBytes)/2)
 		for i := range dir {
