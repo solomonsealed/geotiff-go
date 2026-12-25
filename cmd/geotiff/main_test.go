@@ -168,6 +168,28 @@ func TestRead(t *testing.T) {
 	}
 }
 
+// lateFile takes every write and fails when it is closed, as a file on a network file
+// system may when the disk is full.
+type lateFile struct {
+	bytes.Buffer
+	err error
+}
+
+func (f *lateFile) Close() error { return f.err }
+
+func TestReadReportsAFailedClose(t *testing.T) {
+	in := makeFile(t)
+	out := &lateFile{err: errors.New("no space left on device")}
+	defer func(create func(string) (io.WriteCloser, error)) { createFile = create }(createFile)
+	createFile = func(string) (io.WriteCloser, error) { return out, nil }
+	if err := runRead(t.Context(), []string{"-o", "out.bin", in}, io.Discard); !errors.Is(err, out.err) {
+		t.Errorf("read -o returned %v when the close failed", err)
+	}
+	if out.Len() != 2*600*400 {
+		t.Errorf("%d bytes written", out.Len())
+	}
+}
+
 func TestTranslate(t *testing.T) {
 	in := makeFile(t)
 	dir := t.TempDir()
