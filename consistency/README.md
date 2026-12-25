@@ -40,7 +40,7 @@ A run takes about two minutes, nearly all of it `TestEPSGTable`, and ends with:
 
 ```
 consistency: live, against oracle.py
-consistency: 1227 files, 1871 IFDs, 8719 block offsets and sizes, 1856 images and 5568 windows (20504264 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
+consistency: 1228 files, 1872 IFDs, 8720 block offsets and sizes, 1857 images and 5571 windows (20504268 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
 consistency: 1142 files validated by both validators, 223 messages identical
 consistency: 574 COGs written, 358 byte-identical to GDAL's, 216 value-identical, 574 passed both validators
 consistency: 244 built overview levels compared, 244 identical
@@ -68,7 +68,7 @@ GEOTIFF_PYTHON=.venv/bin/python GEOTIFF_GDAL_PYTHON=... go test ./consistency/ -
 
 ## The corpus
 
-`gencorpus.py` writes `testdata/corpus.zip`, 1227 files and 11 MB, with what made each
+`gencorpus.py` writes `testdata/corpus.zip`, 1228 files and 11 MB, with what made each
 file in its `manifest.json`:
 
 | Files | What they vary |
@@ -79,7 +79,7 @@ file in its `manifest.json`:
 | `ov_*` | Built overviews: every data type and method, odd sizes, nodata, masks, alpha, band interleave |
 | `sparse_*` | Tiles never written, which read as nodata, including 64-bit values a double can't hold |
 | `mask_*`, `cogmask_*` | Internal masks |
-| `geo_*`, `meta_*` | Georeferencing and metadata as GDAL's GTiff driver writes them |
+| `geo_*`, `meta_*` | Georeferencing and metadata as GDAL's GTiff driver writes them. `geo_no_raster_type.tif` is changed by hand: its GeoKeys have no raster type |
 | `riocogeo_*`, `exporter_geotiff.tif` | Other writers: rio-cogeo, and a Python copy of the Icechunk exporter's encoder |
 | `edge_*` | Files changed by hand: bad headers, IFD loops, truncation, zeroed tiles, old-style LZW, FillOrder 2, predictor tags where they mean nothing |
 | `unsupported_*` | Valid files this library refuses clearly: JPEG, LERC, CCITT, odd bit depths |
