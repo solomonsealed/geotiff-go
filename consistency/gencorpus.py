@@ -491,6 +491,14 @@ def gen_georef(c):
     with rasterio.open(out, "w", driver="GTiff", width=W, height=H, count=1, dtype="uint8", transform=UTM) as d:
         d.write(data)
         d.update_tags(AREA_OR_POINT="Point")
+    # GDAL writes GTRasterTypeGeoKey with every CRS. Other writers can leave it out,
+    # and GDAL then reports no AREA_OR_POINT.
+    out = c.add("geo_no_raster_type.tif", "georef", note="GeoKeys without GTRasterTypeGeoKey")
+    with rasterio.open(out, "w", driver="GTiff", width=1, height=1, count=1, dtype="uint16", transform=UTM) as d:
+        d.write(np.ones((1, 1, 1), "uint16"))
+    b = open(out, "rb").read()
+    keys = struct.pack("<12H", 1, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, 32610)
+    open(out, "wb").write(add_tag(b + keys, 34735, 3, 12, struct.pack("<I", len(b))))
     out = c.add("geo_gcps.tif", "georef", gcps=True)
     gcps = [GroundControlPoint(0, 0, 100, 200), GroundControlPoint(0, W, 150, 200), GroundControlPoint(H, 0, 100, 150), GroundControlPoint(H, W, 150, 150)]
     with rasterio.open(out, "w", driver="GTiff", width=W, height=H, count=1, dtype="uint8", gcps=gcps, crs="EPSG:4326") as d:
