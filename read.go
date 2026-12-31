@@ -187,6 +187,7 @@ func (r *reader) run(ctx context.Context) error {
 	var refs []blockRef
 	var limitErr error
 	maxStored := img.file.opts.Limits.MaxBlockBytes
+	rowBytes := uint64(img.blockRowBytes())
 	add := func(band int) {
 		for y := y0; y <= y1; y++ {
 			for x := x0; x <= x1; x++ {
@@ -219,8 +220,8 @@ func (r *reader) run(ctx context.Context) error {
 					// Many writers put a whole uncompressed image in one strip.
 					row = max(r.w.Row-y*img.blockH, 0)
 					rows = min(r.w.Row+r.w.Height-y*img.blockH, h) - row
-					off += uint64(img.blockBytes(w, row))
-					n = uint64(img.blockBytes(w, rows))
+					off += uint64(row) * rowBytes
+					n = uint64(rows) * rowBytes
 				}
 				if int64(n) > 2*maxStored {
 					limitErr = fmt.Errorf("%w: block (%d, %d) stores %d bytes", ErrLimit, x, y, n)
