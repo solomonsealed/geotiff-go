@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	geotiff "github.com/solomonsealed/geotiff-go"
 	"github.com/solomonsealed/geotiff-go/codec"
@@ -1192,6 +1194,48 @@ func (s *countingStore) Get(ctx context.Context, key string, r zarr.ByteRange) (
 	return s.Store.Get(ctx, key, r)
 }
 
+// farStore answers each request after a second, on the clock of a synctest bubble. So the
+// seconds that pass say how many requests waited for one another.
+type farStore struct{ countingStore }
+
+func (s *farStore) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	time.Sleep(time.Second)
+	return s.countingStore.Get(ctx, key, r)
+}
+
+// The quick check waits for what Open reads, and then asks for all the rest at the same
+// time: the .ovr sidecar, and each image's block offsets if Open has not read them.
+func TestQuickValidationRequests(t *testing.T) {
+	for _, tc := range []struct {
+		size     int
+		requests int64
+	}{
+		{256, 2},
+		{1024, 5}, // 4096 tiles: the offsets of three images are far from the start
+	} {
+		_, st := open(t, write(t, Spec{Width: tc.size, Height: tc.size, Bands: 1, DataType: "uint8", BlockSize: 16, Compress: None,
+			Overviews: Overviews{Resampling: Nearest}}, newRamp(t, tc.size, tc.size, 1, "uint8")))
+		for _, concurrency := range []int{1, 16} {
+			synctest.Test(t, func(t *testing.T) {
+				far := &farStore{countingStore{Store: st}}
+				start := time.Now()
+				r, err := Validate(t.Context(), far, "f.tif", &ValidateOptions{Open: &geotiff.Options{Concurrency: concurrency}})
+				if err != nil || !r.Valid() {
+					t.Fatalf("%v %+v", err, r)
+				}
+				seconds := int64(time.Since(start) / time.Second)
+				want := int64(2)
+				if concurrency == 1 {
+					want = tc.requests
+				}
+				if n := far.requests.Load(); n != tc.requests || seconds != want {
+					t.Errorf("%d pixels wide, concurrency %d: %d requests in %d seconds, want %d in %d", tc.size, concurrency, n, seconds, tc.requests, want)
+				}
+			})
+		}
+	}
+}
+
 // The full check reads a block's trailer and the leader after it in one request.
 // Reading each by itself took 132 requests for the file of 64 tiles, and 348 for
 // the one with overviews and a mask.
@@ -1200,17 +1244,17 @@ func TestFullValidationRequests(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		spec Spec
-		// most is the most requests Validate may make: four for the quick check
-		// (Open, the .ovr sidecar and two for the ghost area), the .msk sidecar
-		// if there is a mask, and one more than there are blocks.
+		// most is the most requests Validate may make: two for the quick check
+		// (Open and the .ovr sidecar), the .msk sidecar if there is a mask, and
+		// one more than there are blocks.
 		most int64
 	}{
 		{"64 tiles", Spec{Width: 1024, Height: 1024, Bands: 1, DataType: "uint8", BlockSize: 128,
-			Overviews: Overviews{Mode: OverviewsNone}}, 64 + 5},
+			Overviews: Overviews{Mode: OverviewsNone}}, 64 + 3},
 		{"overviews and a mask", Spec{Width: 1024, Height: 1024, Bands: 1, DataType: "uint8", BlockSize: 128,
-			Mask: true, Overviews: Overviews{Resampling: Nearest}}, 2*(64+16+4+1) + 6},
+			Mask: true, Overviews: Overviews{Resampling: Nearest}}, 2*(64+16+4+1) + 4},
 		{"three bands apart", Spec{Width: 1024, Height: 1024, Bands: 3, DataType: "uint8", BlockSize: 128,
-			Interleave: Band, Overviews: Overviews{Resampling: Nearest}}, 3*(64+16+4+1) + 5},
+			Interleave: Band, Overviews: Overviews{Resampling: Nearest}}, 3*(64+16+4+1) + 3},
 	} {
 		_, st := open(t, write(t, tc.spec, newRamp(t, 1024, 1024, tc.spec.Bands, "uint8")))
 		var first *Report

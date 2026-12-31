@@ -80,11 +80,34 @@ func Validate(ctx context.Context, st zarr.Store, key string, opts *ValidateOpti
 	if opts == nil {
 		opts = &ValidateOptions{}
 	}
+	st = &headStore{Store: st, key: key}
 	f, err := geotiff.Open(ctx, st, key, opts.Open)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotGeoTIFF, err)
 	}
 	return validateFile(ctx, st, f, opts)
+}
+
+// headStore keeps the start of a file, which is what Open reads first. It holds the
+// ghost area, which the script reads again.
+type headStore struct {
+	zarr.Store
+	key  string
+	head []byte
+}
+
+func (s *headStore) Get(ctx context.Context, key string, r zarr.ByteRange) ([]byte, bool, error) {
+	if key != s.key {
+		return s.Store.Get(ctx, key, r)
+	}
+	if n := int64(len(s.head)); r.Offset >= 0 && r.Length > 0 && r.Length <= n && r.Offset <= n-r.Length {
+		return s.head[r.Offset:][:r.Length], true, nil
+	}
+	data, ok, err := s.Store.Get(ctx, key, r)
+	if s.head == nil && r.Offset == 0 { // Open's first request, which no other overlaps
+		s.head = data
+	}
+	return data, ok, err
 }
 
 func validateFile(ctx context.Context, st zarr.Store, f *geotiff.File, opts *ValidateOptions) (*Report, error) {
@@ -97,7 +120,27 @@ func validateFile(ctx context.Context, st zarr.Store, f *geotiff.File, opts *Val
 		data, ok, err := st.Get(ctx, f.Key()+ext, zarr.ByteRange{Offset: 0, Length: 1})
 		return err == nil && ok && len(data) > 0
 	}
-	if sidecar(".ovr") {
+	concurrency := runtime.GOMAXPROCS(0)
+	if opts.Open != nil && opts.Open.Concurrency > 0 {
+		concurrency = opts.Open.Concurrency
+	}
+	// What needs a request of its own is asked for at the same time: whether there is a
+	// sidecar, and where each image's blocks start.
+	images := append([]*geotiff.Image{main}, ovs...)
+	offsets, offsetErrs := make([]int64, len(images)), make([]error, len(images))
+	var ovrFile bool
+	err := parallel(ctx, len(images)+1, concurrency, func(i int) error {
+		if i == 0 {
+			ovrFile = sidecar(".ovr")
+		} else {
+			offsets[i-1], offsetErrs[i-1] = firstBlockOffset(ctx, images[i-1])
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ovrFile {
 		r.Errors = append(r.Errors, "Overviews found in external .ovr file. They should be internal")
 	}
 
@@ -193,18 +236,12 @@ func validateFile(ctx context.Context, st zarr.Store, f *geotiff.File, opts *Val
 	}
 
 	// The imagery starts with the smallest overview and ends with full resolution.
-	first, err := firstBlockOffset(ctx, main)
-	if err != nil {
-		return nil, err
-	}
-	r.DataOffsets = []int64{first}
-	for _, ov := range ovs {
-		o, err := firstBlockOffset(ctx, ov)
+	for _, err := range offsetErrs {
 		if err != nil {
 			return nil, err
 		}
-		r.DataOffsets = append(r.DataOffsets, o)
 	}
+	r.DataOffsets = offsets
 	d := r.DataOffsets
 	if last := d[len(d)-1]; last != 0 && last < r.IFDOffsets[len(r.IFDOffsets)-1] {
 		if len(ovs) > 0 {
@@ -245,12 +282,8 @@ func validateFile(ctx context.Context, st zarr.Store, f *geotiff.File, opts *Val
 				bands = append(bands, fullBand{fmt.Sprintf("Mask band of overview %d", i), ov.Mask(), false})
 			}
 		}
-		concurrency := runtime.GOMAXPROCS(0)
 		maxRun := int64(maxPrefetchRun)
 		if opts.Open != nil {
-			if opts.Open.Concurrency > 0 {
-				concurrency = opts.Open.Concurrency
-			}
 			if l := opts.Open.Limits.MaxBlockArrayBytes; l > 0 {
 				maxRun = min(maxRun, l)
 			}
