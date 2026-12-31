@@ -7,16 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	geotiff "github.com/solomonsealed/geotiff-go"
+	"github.com/solomonsealed/geotiff-go/codec"
 	"github.com/solomonsealed/geotiff-go/geokeys"
 	zarr "github.com/solomonsealed/zarr-go"
 )
@@ -227,7 +230,10 @@ func TestBigTIFFDecision(t *testing.T) {
 		big  bool
 	}{
 		{"small", Spec{Width: 1000, Height: 1000, Bands: 1, DataType: "uint8"}, false},
-		{"just under", Spec{Width: 65000, Height: 65000, Bands: 1, DataType: "uint8"}, false},
+		{"just under", Spec{Width: 65000, Height: 65000, Bands: 1, DataType: "uint8", Compress: None}, false},
+		{"just under, Deflate", Spec{Width: 65000, Height: 65000, Bands: 1, DataType: "uint8", Compress: Deflate}, false},
+		{"over if LZW makes it larger", Spec{Width: 65000, Height: 65000, Bands: 1, DataType: "uint8", Compress: LZW}, true},
+		{"just under, LZW", Spec{Width: 54000, Height: 54000, Bands: 1, DataType: "uint8", Compress: LZW}, false},
 		{"over", Spec{Width: 70000, Height: 70000, Bands: 1, DataType: "uint8"}, true},
 		{"over by bands", Spec{Width: 40000, Height: 40000, Bands: 3, DataType: "uint8"}, true},
 		{"over by type", Spec{Width: 40000, Height: 40000, Bands: 1, DataType: "float32"}, true},
@@ -245,6 +251,103 @@ func TestBigTIFFDecision(t *testing.T) {
 		}
 		if p.big != c.big {
 			t.Errorf("%s: BigTIFF %v (worst case %d)", c.name, p.big, p.worstCase())
+		}
+	}
+}
+
+// hostileTiles returns tiles that make an encoder's output larger than its input: noise,
+// bytes in which no pair of neighbours comes twice in 65536, so that LZW finds no string
+// in its table, and a byte and two pairs in turns, the worst for PackBits.
+func hostileTiles(n int) map[string][]byte {
+	rng := rand.New(rand.NewPCG(5, 6))
+	noise, pairs, runs := make([]byte, n), make([]byte, n), make([]byte, n)
+	var step [256]byte
+	for i := range n {
+		noise[i] = byte(rng.Uint32())
+		runs[i] = []byte{1, 2, 2, 3, 3}[i%5] + byte(i/5%7)*4
+		if i%65536 == 0 {
+			clear(step[:])
+		} else {
+			b := pairs[i-1]
+			pairs[i] = b + step[b]
+			step[b]++
+		}
+	}
+	return map[string][]byte{"noise": noise, "pairs": pairs, "runs": runs}
+}
+
+// No tile encodes to more than maxEncoded.
+func TestMaxEncoded(t *testing.T) {
+	for _, rowBytes := range []int{16, 130, 2048} {
+		for _, rows := range []int{16, 256} {
+			for name, tile := range hostileTiles(rows * rowBytes) {
+				for _, comp := range codec.Registered() {
+					for _, level := range []int{1, 0, 9} {
+						if comp == codec.LZMA && len(tile) > 1<<16 { // slow
+							continue
+						}
+						enc, err := codec.Encode(comp, nil, tile, codec.Params{RowBytes: rowBytes, BitsPerSample: 8, Level: level})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if limit := maxEncoded(comp, int64(len(tile)), int64(rows)); int64(len(enc)) > limit {
+							t.Errorf("%s, %d rows of %d bytes of %s, level %d: %d bytes, more than %d", codec.Name(comp), rows, rowBytes, name, level, len(enc), limit)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// discard is an Output that keeps nothing.
+type discard struct{}
+
+func (discard) Write(b []byte) (int, error)  { return len(b), nil }
+func (discard) PatchStart(int, []byte) error { return nil }
+
+// The largest image for which Auto stays with classic TIFF has to fit into 4 GiB even if
+// no tile compresses, and has to come close to them.
+func TestLargestClassicFileFits(t *testing.T) {
+	const side = 128
+	for _, compress := range []Compression{None, LZW, Deflate, PackBits, ZSTD, LZMA} {
+		tag, err := compress.tag()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var worst []byte
+		for _, tile := range hostileTiles(side * side) {
+			enc, err := codec.Encode(tag, nil, tile, codec.Params{RowBytes: side, BitsPerSample: 8})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(enc) > len(worst) {
+				worst = enc
+			}
+		}
+		planOf := func(rows int) *plan { // an image of 8 x rows tiles
+			s := Spec{Width: 8 * side, Height: rows * side, Bands: 1, DataType: "uint8", BlockSize: side, Compress: compress,
+				Overviews: Overviews{Mode: OverviewsNone}}
+			if err := s.normalize(); err != nil {
+				t.Fatal(err)
+			}
+			p, err := newPlan(&s, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		p := planOf(sort.Search(1<<16, func(rows int) bool { return planOf(rows + 1).big }))
+		w := &writer{plan: p, out: discard{}, pos: p.size}
+		img := p.levels[0].image
+		for i := range img.blockCount() {
+			if err := w.emit(img, i, worst); err != nil {
+				t.Errorf("%s: tile %d of %d: %v", compress, i, img.blockCount(), err)
+				break
+			}
+		}
+		if w.pos < math.MaxUint32/100*98 {
+			t.Errorf("%s: BigTIFF already for a file of %d bytes at most", compress, w.pos)
 		}
 	}
 }

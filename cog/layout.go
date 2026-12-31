@@ -355,7 +355,7 @@ func newPlan(s *Spec, levels []Size) (*plan, error) {
 			return nil, specError("overview level %d of %d x %d follows %d x %d", i+1, l.Width, l.Height, prevW, prevH)
 		}
 	}
-	// The worst case of a classic file decides BigTIFF.
+	// The worst case of a classic file decides BigTIFF, because emit can't go past 4 GiB.
 	switch s.BigTIFF {
 	case Yes:
 		p.big = true
@@ -366,7 +366,7 @@ func newPlan(s *Spec, levels []Size) (*plan, error) {
 		if err := p.layout(levels); err != nil {
 			return nil, err
 		}
-		if p.worstCase() > 1<<32 {
+		if p.worstCase() > math.MaxUint32 {
 			p.big = true
 		}
 	}
@@ -376,13 +376,32 @@ func newPlan(s *Spec, levels []Size) (*plan, error) {
 	return p, nil
 }
 
-// worstCase is the file's size with every tile uncompressed.
+// worstCase is the file's size with every tile as large as its codec can make it.
 func (p *plan) worstCase() int64 {
 	total := p.size
 	for _, img := range p.ifds {
-		total += int64(img.blockCount()) * (int64(img.tileBytes) + 8)
+		total += int64(img.blockCount()) * (maxEncoded(img.compression, int64(img.tileBytes), int64(img.tileH)) + 8)
 	}
 	return total
+}
+
+// maxEncoded returns a size that a tile of n bytes never passes when it is encoded.
+// Tiles that don't compress grow, and by far the most under LZW, the default.
+func maxEncoded(compression int, n, rows int64) int64 {
+	switch compression {
+	case codec.None:
+		return n
+	case codec.LZW:
+		// A table takes 3836 codes before it is cleared. They have 9 to 12 bits, 11.27
+		// on average, and each may stand for a single byte.
+		return n + n*41/100 + 16
+	case codec.PackBits:
+		// Five bytes like abbcc take six, and each row is encoded on its own.
+		return n + n/5 + rows
+	}
+	// Deflate, ZSTD and LZMA store what they can't compress, with a few bytes for each
+	// piece and up to 60 for the whole.
+	return n + n/256 + 128
 }
 
 func (p *plan) layout(levels []Size) error {
