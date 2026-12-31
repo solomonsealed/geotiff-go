@@ -129,7 +129,11 @@ func (r *reader) prepare() error {
 		return fmt.Errorf("%w: a read of %d x %d x %d %s, past MaxDecodedBytes %d", ErrLimit, len(r.bands), r.w.Width, r.w.Height, name, limits.MaxDecodedBytes)
 	}
 	r.plane = plane
-	if bb := img.blockBytes(img.blockW, img.blockH); bb > limits.MaxBlockBytes || bb >= math.MaxInt32*1024 {
+	rows := img.blockH
+	if img.compression == codec.None {
+		rows = min(rows, r.w.Height) // run reads no others
+	}
+	if bb := img.blockBytes(img.blockW, rows); bb > limits.MaxBlockBytes || bb >= math.MaxInt32*1024 {
 		return fmt.Errorf("%w: a block of %d bytes, past MaxBlockBytes %d", ErrLimit, bb, limits.MaxBlockBytes)
 	}
 	r.bandSlot = make([][]int, img.bands)
@@ -168,6 +172,7 @@ func fillBytes(buf, elem []byte) {
 // blockRef is one block a read needs.
 type blockRef struct {
 	x, y, band int // the block's position; band is -1 for a chunky block
+	row, rows  int // the rows to read: all of them, unless the block is uncompressed
 	off, n     int64
 }
 
@@ -204,11 +209,24 @@ func (r *reader) run(ctx context.Context) error {
 					limitErr = fmt.Errorf("%w: block (%d, %d) at %d, %d bytes", ErrCorrupt, x, y, off, n)
 					return
 				}
+				row, rows := 0, h
+				if img.compression == codec.None {
+					if n < uint64(size) {
+						limitErr = fmt.Errorf("geotiff: block (%d, %d) of IFD %d: %w: %d bytes for a block of %d", x, y, img.index, ErrCorrupt, n, size)
+						return
+					}
+					// Each row has its place, so the window's rows can be read alone.
+					// Many writers put a whole uncompressed image in one strip.
+					row = max(r.w.Row-y*img.blockH, 0)
+					rows = min(r.w.Row+r.w.Height-y*img.blockH, h) - row
+					off += uint64(img.blockBytes(w, row))
+					n = uint64(img.blockBytes(w, rows))
+				}
 				if int64(n) > 2*maxStored {
 					limitErr = fmt.Errorf("%w: block (%d, %d) stores %d bytes", ErrLimit, x, y, n)
 					return
 				}
-				refs = append(refs, blockRef{x, y, band, int64(off), int64(n)})
+				refs = append(refs, blockRef{x, y, band, row, rows, int64(off), int64(n)})
 			}
 		}
 	}
@@ -313,13 +331,10 @@ func (r *reader) run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// decodeBlock decodes a block's raw bytes and copies what the window needs into
-// the result. It returns the block buffer for reuse.
+// decodeBlock decodes the raw bytes of a block's rows and copies what the window
+// needs into the result. It returns the block buffer for reuse.
 func (r *reader) decodeBlock(ref blockRef, raw, buf []byte) ([]byte, error) {
 	img := r.img
-	index := img.blockIndex(ref.x, ref.y, max(ref.band, 0))
-	w, h := img.blockPixels(index)
-	size := int(img.blockBytes(w, h))
 	if img.fillOrder == 2 {
 		raw = append([]byte(nil), raw...)
 		codec.ReverseBits(raw)
@@ -328,11 +343,9 @@ func (r *reader) decodeBlock(ref blockRef, raw, buf []byte) ([]byte, error) {
 	var block []byte
 	swap := img.file.order == binary.BigEndian && img.bits > 8
 	if img.compression == codec.None && !swap {
-		if len(raw) < size {
-			return buf, fmt.Errorf("%w: %d bytes for a block of %d", ErrCorrupt, len(raw), size)
-		}
-		block = raw[:size]
+		block = raw
 	} else {
+		size := int(img.blockBytes(img.blockW, ref.rows))
 		if cap(buf) < size {
 			buf = make([]byte, size)
 		}
@@ -345,7 +358,7 @@ func (r *reader) decodeBlock(ref blockRef, raw, buf []byte) ([]byte, error) {
 			return buf, err
 		}
 	}
-	r.copyBlock(ref, block, w, h)
+	r.copyBlock(ref, block)
 	return buf, nil
 }
 
@@ -384,14 +397,16 @@ func (r *reader) undoPrediction(block []byte, swap bool) error {
 	return codec.UndoPredictor(block, p)
 }
 
-// copyBlock copies the overlap of a decoded block and the window into the result.
-func (r *reader) copyBlock(ref blockRef, block []byte, w, h int) {
+// copyBlock copies the overlap of a block's decoded rows and the window into the
+// result.
+func (r *reader) copyBlock(ref blockRef, block []byte) {
 	img := r.img
-	blockCol, blockRow := ref.x*img.blockW, ref.y*img.blockH
+	w := img.blockW
+	blockCol, blockRow := ref.x*w, ref.y*img.blockH+ref.row
 	col0 := max(r.w.Col, blockCol)
 	col1 := min(r.w.Col+r.w.Width, blockCol+w)
 	row0 := max(r.w.Row, blockRow)
-	row1 := min(r.w.Row+r.w.Height, blockRow+h)
+	row1 := min(r.w.Row+r.w.Height, blockRow+ref.rows)
 	if col0 >= col1 || row0 >= row1 {
 		return
 	}
