@@ -365,10 +365,12 @@ func (r *reader) load(ctx context.Context, groups []group) error {
 	}
 
 	// One goroutine fetches one group at a time. More than there are groups only help to
-	// decode: no more than there are processors, or than blocks fit in MaxBlockBytes.
-	decoders := min(int64(count), int64(runtime.GOMAXPROCS(0)), img.file.opts.Limits.MaxBlockBytes/r.blockBytes)
+	// decode, and no more than there are processors. Each holds a decoded block, and
+	// together these fit in MaxBlockBytes, as one block does.
+	goroutines := min(max(len(groups), min(count, runtime.GOMAXPROCS(0))), r.concurrency)
+	goroutines = int(min(int64(goroutines), img.file.opts.Limits.MaxBlockBytes/r.blockBytes))
 	var wg sync.WaitGroup
-	for range min(max(len(groups), int(decoders)), r.concurrency) - 1 {
+	for range goroutines - 1 {
 		wg.Go(work)
 	}
 	work()
