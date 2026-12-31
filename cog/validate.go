@@ -8,7 +8,9 @@ package cog
 // SPDX-License-Identifier: MIT
 //
 // Its checks, their order and its messages are the script's, so Validate and the
-// script reject the same files with the same words.
+// script reject the same files with the same words. The port is of GDAL 3.10.1's
+// script, and for images whose bands have tiles of their own of GDAL 3.11's, the first
+// to look at more than one band.
 
 import (
 	"cmp"
@@ -253,10 +255,14 @@ func validateFile(ctx context.Context, st zarr.Store, f *geotiff.File, opts *Val
 				maxRun = min(maxRun, l)
 			}
 		}
-		c := fullChecker{ctx: ctx, st: st, key: f.Key(), r: r, orderMajor: orderMajor, leader: leader, trailer: trailer}
+		c := fullChecker{
+			ctx: ctx, st: st, key: f.Key(), r: r, orderMajor: orderMajor, leader: leader, trailer: trailer,
+			// The ghost area says INTERLEAVE=BAND for this layout too.
+			tileInterleaved: main.Metadata("IMAGE_STRUCTURE")["INTERLEAVE"] == "TILE",
+		}
 		c.prefetch(bands, concurrency, maxRun)
 		for _, b := range bands {
-			if err := c.band(b.name, b.img, b.maskInterleaved); err != nil {
+			if err := c.image(b); err != nil {
 				return nil, err
 			}
 		}
@@ -281,7 +287,7 @@ func firstBlockOffset(ctx context.Context, img *geotiff.Image) (int64, error) {
 	return 0, nil
 }
 
-// fullBand is one call of the script's full_check_band.
+// fullBand is an image or a mask that the full check looks at.
 type fullBand struct {
 	name            string
 	img             *geotiff.Image
@@ -296,6 +302,11 @@ type fullChecker struct {
 	key                         string
 	r                           *Report
 	orderMajor, leader, trailer bool
+	// tileInterleaved says that a band-interleaved image has the first tile of each
+	// band, then the second of each, and not band after band.
+	tileInterleaved bool
+	// last is the offset of the block checked before.
+	last int64
 	// runs holds what prefetch fetched, by offset. A run it didn't fetch has
 	// no data.
 	runs []fetched
@@ -323,23 +334,21 @@ func (c *fullChecker) prefetch(bands []fullBand, concurrency int, maxRun int64) 
 plan:
 	for _, b := range bands {
 		across, down := b.img.Blocks()
-		for y := range down {
-			for x := range across {
-				off, count, err := b.img.BlockInfo(c.ctx, x, y, 0)
-				if err != nil {
-					break plan
-				}
-				if off <= 0 {
-					continue
-				}
-				// A range that would start before the file, or whose end
-				// overflows, is left for the check, which finds it missing.
-				if c.leader && off >= 4 {
-					spans = append(spans, span{off - 4, off})
-				}
-				if c.trailer && count >= 4 && count <= math.MaxInt64-4-off {
-					spans = append(spans, span{off + count - 4, off + count + 4})
-				}
+		for i := range b.img.BlockCount() {
+			off, count, err := b.img.BlockInfo(c.ctx, i%across, i/across%down, i/across/down)
+			if err != nil {
+				break plan
+			}
+			if off <= 0 {
+				continue
+			}
+			// A range that would start before the file, or whose end
+			// overflows, is left for the check, which finds it missing.
+			if c.leader && off >= 4 {
+				spans = append(spans, span{off - 4, off})
+			}
+			if c.trailer && count >= 4 && count <= math.MaxInt64-4-off {
+				spans = append(spans, span{off + count - 4, off + count + 4})
 			}
 		}
 	}
@@ -387,7 +396,49 @@ func (c *fullChecker) get(off, n int64) ([]byte, bool, error) {
 	return c.st.Get(c.ctx, c.key, zarr.ByteRange{Offset: off, Length: n})
 }
 
-func (c *fullChecker) band(name string, img *geotiff.Image, maskInterleaved bool) error {
+// image checks the blocks of an image, band after band if each band has blocks of its
+// own.
+func (c *fullChecker) image(b fullBand) error {
+	c.last = 0
+	bands := b.img.Bands()
+	if bands == 1 || b.img.PlanarConfig() == geotiff.PlanarChunky {
+		return c.band(b.name, b.img, 0, b.maskInterleaved)
+	}
+	for band := range bands {
+		if c.tileInterleaved {
+			c.last = 0
+		}
+		name := fmt.Sprintf("Band %d of %s%s", band+1, strings.ToLower(b.name[:1]), b.name[1:])
+		// A mask's tile follows the last band's.
+		if err := c.band(name, b.img, band, b.maskInterleaved && c.tileInterleaved && band == bands-1); err != nil {
+			return err
+		}
+	}
+	if !c.tileInterleaved || !c.orderMajor {
+		return nil
+	}
+	// The order of the bands within each tile. For an overview, the script looks at
+	// the blocks of the full image again.
+	across, down := b.img.Blocks()
+	c.last = 0
+	for i := range across * down * bands {
+		x, y := i/bands%across, i/bands/across
+		off, _, err := b.img.BlockInfo(c.ctx, x, y, i%bands)
+		if err != nil {
+			return err
+		}
+		if off > 0 {
+			if off < c.last {
+				c.r.Errors = append(c.r.Errors, fmt.Sprintf("%s: offset of block (%d, %d) is smaller than previous block", b.name, x, y))
+			}
+			c.last = off
+		}
+	}
+	return nil
+}
+
+// band is the script's full_check_band. Band 0 stands for all bands of a chunky image.
+func (c *fullChecker) band(name string, img *geotiff.Image, band int, maskInterleaved bool) error {
 	across, down := img.Blocks()
 	var mask *geotiff.Image
 	if maskInterleaved {
@@ -401,15 +452,14 @@ func (c *fullChecker) band(name string, img *geotiff.Image, maskInterleaved bool
 			}
 		}
 	}
-	var last int64
 	for y := range down {
 		for x := range across {
-			off, count, err := img.BlockInfo(c.ctx, x, y, 0)
+			off, count, err := img.BlockInfo(c.ctx, x, y, band)
 			if err != nil {
 				return err
 			}
 			if off > 0 {
-				if c.orderMajor && off < last {
+				if c.orderMajor && off < c.last {
 					c.r.Errors = append(c.r.Errors, fmt.Sprintf("%s: offset of block (%d, %d) is smaller than previous block", name, x, y))
 				}
 				// A leader that would start before the file, or a trailer whose
@@ -464,13 +514,13 @@ func (c *fullChecker) band(name string, img *geotiff.Image, maskInterleaved bool
 						c.r.Errors = append(c.r.Errors, fmt.Sprintf("Mask of %s: for block (%d, %d), offset is %d, whereas %d was expected", name, x, y, maskOff, expected))
 					}
 				} else if off == 0 && maskOff > 0 {
-					if c.orderMajor && maskOff < last {
+					if c.orderMajor && maskOff < c.last {
 						c.r.Errors = append(c.r.Errors, fmt.Sprintf("Mask of %s: offset of block (%d, %d) is smaller than previous block", name, x, y))
 					}
 					off = maskOff
 				}
 			}
-			last = off
+			c.last = off
 		}
 	}
 	return nil
