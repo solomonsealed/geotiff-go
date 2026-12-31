@@ -40,7 +40,8 @@ type Params struct {
 	// Bands is the number of bands processed together. GDAL's chunk size
 	// depends on it, which matters only to the last bit of some float results.
 	Bands int
-	// NoData is the band's nodata value: nil, or a float64, int64 or uint64.
+	// NoData is the band's nodata value: nil, or a float64, int64 or uint64. It is
+	// rounded to float32 for float32 data.
 	NoData any
 	// IsMask says the band is a mask of 0s and 255s, which is its own mask.
 	IsMask bool
@@ -132,6 +133,11 @@ func (s *Step) parseNoData() error {
 		s.nodataI = int64(min(v, math.MaxInt64))
 	default:
 		return fmt.Errorf("overview: nodata of type %T", v)
+	}
+	if s.p.DataType == "float32" {
+		// The value that a pixel can hold. The shortest text for the lowest float32 is
+		// -3.4028235e+38, which as a float64 is out of a float32's range.
+		s.nodata = float64(float32(s.nodata))
 	}
 	s.hasNoData = true
 	s.noDataMask = noDataInRange(s.nodata, s.p.DataType)

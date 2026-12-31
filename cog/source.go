@@ -3,7 +3,6 @@ package cog
 import (
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -95,12 +94,21 @@ func SpecFromImage(img *geotiff.Image) (Spec, error) {
 			s.ExtraSamples = append(s.ExtraSamples, uint16(v))
 		}
 	}
-	if text, ok := img.NoDataText(); ok {
-		nd, err := noDataFromText(text, img.DataType())
-		if err != nil {
-			return Spec{}, err
+	if v, ok := img.NoData(); ok {
+		s.NoData = v
+		// Only the text has a 64-bit integer's exact value.
+		text, _ := img.NoDataText()
+		text = strings.TrimSpace(text)
+		switch s.DataType {
+		case "int64":
+			if n, err := strconv.ParseInt(text, 10, 64); err == nil {
+				s.NoData = n
+			}
+		case "uint64":
+			if n, err := strconv.ParseUint(text, 10, 64); err == nil {
+				s.NoData = n
+			}
 		}
-		s.NoData = nd
 	}
 	if gt, ok := img.Transform(); ok {
 		s.Transform = gt
@@ -154,30 +162,6 @@ func SpecFromImage(img *geotiff.Image) (Spec, error) {
 		s.BandInfo = bands
 	}
 	return s, nil
-}
-
-// noDataFromText turns the GDAL_NODATA tag's text into the Spec's form, keeping
-// 64-bit integers exact.
-func noDataFromText(text, dt string) (any, error) {
-	text = strings.TrimSpace(text)
-	switch dt {
-	case "int64":
-		if v, err := strconv.ParseInt(text, 10, 64); err == nil {
-			return v, nil
-		}
-	case "uint64":
-		if v, err := strconv.ParseUint(text, 10, 64); err == nil {
-			return v, nil
-		}
-	}
-	if strings.EqualFold(text, "nan") {
-		return math.NaN(), nil
-	}
-	v, err := strconv.ParseFloat(text, 64)
-	if err != nil {
-		return nil, fmt.Errorf("cog: nodata %q: %w", text, err)
-	}
-	return v, nil
 }
 
 // CompressionOf returns the Compression for a file's Compression tag, and false for
