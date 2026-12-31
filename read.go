@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/solomonsealed/geotiff-go/codec"
 	zarr "github.com/solomonsealed/zarr-go"
@@ -96,6 +98,8 @@ type reader struct {
 	out   *zarr.NDArray
 	plane int64 // bytes of one band in the result
 	bit   bool  // a 1-bit mask, expanded to bytes
+
+	blockBytes int64 // the decoded size of a block's rows, at most
 }
 
 func (r *reader) prepare() error {
@@ -133,8 +137,9 @@ func (r *reader) prepare() error {
 	if img.compression == codec.None {
 		rows = min(rows, r.w.Height) // run reads no others
 	}
-	if bb := img.blockBytes(img.blockW, rows); bb > limits.MaxBlockBytes || bb >= math.MaxInt32*1024 {
-		return fmt.Errorf("%w: a block of %d bytes, past MaxBlockBytes %d", ErrLimit, bb, limits.MaxBlockBytes)
+	r.blockBytes = img.blockBytes(img.blockW, rows)
+	if r.blockBytes > limits.MaxBlockBytes || r.blockBytes >= math.MaxInt32*1024 {
+		return fmt.Errorf("%w: a block of %d bytes, past MaxBlockBytes %d", ErrLimit, r.blockBytes, limits.MaxBlockBytes)
 	}
 	r.bandSlot = make([][]int, img.bands)
 	for slot, b := range r.bands {
@@ -257,10 +262,6 @@ func (r *reader) run(ctx context.Context) error {
 		}
 		return 0
 	})
-	type group struct {
-		refs     []blockRef
-		off, end int64
-	}
 	var groups []group
 	for i := 0; i < len(refs); {
 		start, end := refs[i].off, refs[i].off+refs[i].n
@@ -272,59 +273,105 @@ func (r *reader) run(ctx context.Context) error {
 		groups = append(groups, group{refs[i:j], start, end})
 		i = j
 	}
+	return r.load(ctx, groups)
+}
 
-	// A worker takes one group at a time, so memory is bounded by the
-	// concurrency limit times the span limit, and each worker reuses one
-	// block buffer.
+// group is the blocks that one request fetches.
+type group struct {
+	refs     []blockRef
+	off, end int64
+}
+
+// load fetches groups and decodes their blocks into the result. The caller's goroutine
+// and up to r.concurrency-1 more take turns at both: a free one decodes blocks that are
+// here, and fetches the next group only if there are none. So the blocks of one request
+// are decoded at once too, and there are never more groups in memory than goroutines.
+func (r *reader) load(ctx context.Context, groups []group) error {
+	img := r.img
+	// A job is what one goroutine decodes at a time: one block of a group, or as many
+	// small ones as fit in 64 KiB, so that handing them out takes little of the time.
+	type job struct {
+		refs []blockRef
+		data []byte // the group's bytes, from off
+		off  int64
+	}
+	perJob, count := int(max(64<<10/r.blockBytes, 1)), 0
+	for _, g := range groups {
+		count += (len(g.refs) + perJob - 1) / perJob
+	}
+	jobs := make(chan job, count) // closed when all groups are fetched
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
+		next, fetched atomic.Int64
+		errOnce       sync.Once
+		firstErr      error
 	)
-	work := make(chan group)
 	fail := func(err error) {
 		errOnce.Do(func() {
 			firstErr = err
 			cancel()
 		})
 	}
-	workers := min(r.concurrency, len(groups))
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			var buf []byte
-			for g := range work {
-				if ctx.Err() != nil {
-					continue
-				}
-				data, err := img.file.fetch(ctx, g.off, g.end-g.off)
-				if err != nil {
-					fail(err)
-					continue
-				}
-				for _, ref := range g.refs {
-					buf, err = r.decodeBlock(ref, data[ref.off-g.off:ref.off-g.off+ref.n], buf)
-					if err != nil {
-						fail(fmt.Errorf("geotiff: block (%d, %d) of IFD %d: %w", ref.x, ref.y, img.index, err))
-						break
-					}
-				}
+	fetch := func(g group) {
+		data, err := img.file.fetch(ctx, g.off, g.end-g.off)
+		if err != nil {
+			fail(err)
+			return
+		}
+		for refs := range slices.Chunk(g.refs, perJob) {
+			jobs <- job{refs, data, g.off}
+		}
+		if int(fetched.Add(1)) == len(groups) {
+			close(jobs)
+		}
+	}
+	decode := func(j job, buf []byte) []byte {
+		for _, ref := range j.refs {
+			var err error
+			if buf, err = r.decodeBlock(ref, j.data[ref.off-j.off:][:ref.n], buf); err != nil {
+				fail(fmt.Errorf("geotiff: block (%d, %d) of IFD %d: %w", ref.x, ref.y, img.index, err))
+				break
 			}
-		}()
-	}
-	for _, g := range groups {
-		select {
-		case work <- g:
-		case <-ctx.Done():
 		}
-		if ctx.Err() != nil {
-			break
+		return buf
+	}
+	work := func() {
+		var buf []byte // holds one decoded block after the other
+		for ctx.Err() == nil {
+			select {
+			case j, more := <-jobs:
+				if !more {
+					return
+				}
+				buf = decode(j, buf)
+				continue
+			default:
+			}
+			if i := int(next.Add(1)) - 1; i < len(groups) {
+				fetch(groups[i])
+				continue
+			}
+			select { // for another goroutine to fetch the last groups
+			case j, more := <-jobs:
+				if !more {
+					return
+				}
+				buf = decode(j, buf)
+			case <-ctx.Done():
+			}
 		}
 	}
-	close(work)
+
+	// One goroutine fetches one group at a time. More than there are groups only help to
+	// decode: no more than there are processors, or than blocks fit in MaxBlockBytes.
+	decoders := min(int64(count), int64(runtime.GOMAXPROCS(0)), img.file.opts.Limits.MaxBlockBytes/r.blockBytes)
+	var wg sync.WaitGroup
+	for range min(max(len(groups), int(decoders)), r.concurrency) - 1 {
+		wg.Go(work)
+	}
+	work()
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
