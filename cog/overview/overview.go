@@ -43,7 +43,8 @@ type Params struct {
 	// NoData is the band's nodata value: nil, or a float64, int64 or uint64. It is
 	// rounded to float32 for float32 data.
 	NoData any
-	// IsMask says the band is a mask of 0s and 255s, which is its own mask.
+	// IsMask says the band is its own mask, as a mask of 0s and 255s is, and an alpha
+	// band beside bands that have a mask: pixels that are 0 as a byte are invalid.
 	IsMask bool
 	// FusedArithmetic says whether the average kernel computes its multiply-adds as
 	// one operation with a single rounding. Fused reproduces GDAL's arm64 wheels bit
@@ -112,6 +113,10 @@ func New(p Params) (*Step, error) {
 	s.chunkW = s.chunkWidth()
 	return s, nil
 }
+
+// HasNoDataMask reports whether the band's nodata value marks invalid pixels: it has one,
+// and its type can hold it.
+func (s *Step) HasNoDataMask() bool { return s.noDataMask }
 
 func (s *Step) parseNoData() error {
 	switch v := s.p.NoData.(type) {
@@ -328,7 +333,7 @@ func window(i int, ratio float64, limit int) (lo, hi int, off, off2 float64) {
 // if it is a mask, what its nodata value says, or nil if all are valid.
 func (s *Step) pixelMask(src, mask []byte) []byte {
 	if s.p.IsMask {
-		return src
+		return s.ownMask(src)
 	}
 	if mask != nil {
 		return mask
@@ -395,6 +400,44 @@ func (s *Step) pixelMask(src, mask []byte) []byte {
 		for i := range n {
 			f := math.Float64frombits(le.Uint64(src[8*i:]))
 			set(i, (nan && f != f) || realEqual64(f, s.nodata))
+		}
+	}
+	return out
+}
+
+// ownMask returns which pixels of a mask or an alpha band are valid. GDAL reads the band
+// as bytes for this, which rounds, and makes 0 of a negative value and of NaN.
+func (s *Step) ownMask(src []byte) []byte {
+	if s.p.DataType == "uint8" {
+		return src
+	}
+	le := binary.LittleEndian
+	out := make([]byte, len(src)/s.size)
+	for i := range out {
+		v := src[s.size*i:]
+		var valid bool
+		switch s.p.DataType {
+		case "int8":
+			valid = int8(v[0]) > 0
+		case "uint16":
+			valid = le.Uint16(v) > 0
+		case "int16":
+			valid = int16(le.Uint16(v)) > 0
+		case "uint32":
+			valid = le.Uint32(v) > 0
+		case "int32":
+			valid = int32(le.Uint32(v)) > 0
+		case "uint64":
+			valid = le.Uint64(v) > 0
+		case "int64":
+			valid = int64(le.Uint64(v)) > 0
+		case "float32":
+			valid = math.Float32frombits(le.Uint32(v))+0.5 >= 1
+		case "float64":
+			valid = math.Float64frombits(le.Uint64(v))+0.5 >= 1
+		}
+		if valid {
+			out[i] = 255
 		}
 	}
 	return out

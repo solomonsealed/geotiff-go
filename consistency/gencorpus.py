@@ -27,7 +27,7 @@ logging.disable(logging.CRITICAL)
 import numpy as np  # noqa: E402
 import rasterio  # noqa: E402
 from rasterio.control import GroundControlPoint  # noqa: E402
-from rasterio.enums import Resampling  # noqa: E402
+from rasterio.enums import ColorInterp, Resampling  # noqa: E402
 from rasterio.shutil import copy as gdal_copy  # noqa: E402
 from rasterio.transform import Affine, from_origin  # noqa: E402
 
@@ -356,6 +356,46 @@ def gen_overviews(c):
                 d.write(data)
             out = c.add(fname, "cog", dtype="int16", bands=3, compress="LZW", predictor=1, interleave="BAND", blocksize=32, resampling=method, built=True)
             gdal_copy(src, out, driver="COG", compress="LZW", blocksize=32, overview_resampling=method, interleave="BAND")
+    # A nodata value and a mask go before an alpha band, which is then its own mask. The
+    # last of four plain bands is an alpha in ExtraSamples and is not one in COLORINTERP.
+    rgba = [ColorInterp.red, ColorInterp.green, ColorInterp.blue, ColorInterp.alpha]
+    for method in ("AVERAGE", "MODE"):
+        for name, dtype, nd, masked, interp in (
+            ("rgba_nodata", "uint8", 9, False, rgba),
+            ("uint16alpha_nodata", "uint16", 9, False, [ColorInterp.gray, ColorInterp.alpha]),
+            ("floatalpha_nodata", "float32", float("nan"), False, [ColorInterp.gray, ColorInterp.alpha, ColorInterp.undefined]),
+            ("rgba_mask", "uint8", None, True, rgba),
+            ("fourbands", "uint8", None, False, [ColorInterp.gray] + [ColorInterp.undefined] * 3),
+        ):
+            count = len(interp)
+            data = pixels(dtype, count, 67, 97, seed=seed_of("ovalpha", name))
+            if nd is not None:
+                data[:, 20:40, 30:55] = nd
+                data[:, ::3, ::2] = nd
+            if ColorInterp.alpha in interp:
+                full = 1 if dtype == "float32" else np.iinfo(dtype).max
+                alpha = data[interp.index(ColorInterp.alpha)]
+                alpha[:] = 0
+                alpha[10:60, 15:80] = full
+                alpha[::7, ::5] = 0
+                alpha[1::7, ::5] = full * 0.25  # as a byte, 0.25 is 0
+                alpha[2::7, ::5] = full * 0.75
+            else:
+                data[-1, 10:60, 15:80] = 0
+            mask = np.full((67, 97), 255, "uint8")
+            mask[15:45, 20:70] = 0
+            mask[::9, ::13] = 0
+            fname = "ov_%s_%s.tif" % (name, method.lower())
+            kw = {} if nd is None else {"nodata": nd}
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), tempfile.TemporaryDirectory() as td:
+                src = os.path.join(td, "s.tif")
+                with rasterio.open(src, "w", driver="GTiff", width=97, height=67, count=count, dtype=dtype, photometric="RGB" if interp[0] == ColorInterp.red else "MINISBLACK", **kw) as d:
+                    d.colorinterp = interp
+                    d.write(data)
+                    if masked:
+                        d.write_mask(mask)
+                out = c.add(fname, "cog", dtype=dtype, bands=count, compress="LZW", predictor=1, blocksize=32, resampling=method, built=True, mask=masked, nodata=None if nd is None else str(nd))
+                gdal_copy(src, out, driver="COG", compress="LZW", blocksize=32, overview_resampling=method)
     # Several bands, and masks.
     for method in ("NEAREST", "AVERAGE", "MODE"):
         data = pixels("uint8", 3, 67, 97, seed=seed_of("ovmb"))

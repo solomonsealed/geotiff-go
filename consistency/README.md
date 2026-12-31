@@ -42,10 +42,10 @@ A run takes about two minutes, nearly all of it `TestEPSGTable`, and ends with:
 
 ```
 consistency: live, against oracle.py
-consistency: 1228 files, 1872 IFDs, 8720 block offsets and sizes, 1857 images and 5571 windows (20504268 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
-consistency: 1142 files validated by both validators, 223 messages identical
-consistency: 574 COGs written, 358 byte-identical to GDAL's, 216 value-identical, 574 passed both validators
-consistency: 244 built overview levels compared, 244 identical
+consistency: 1238 files, 1908 IFDs, 8888 block offsets and sizes, 1893 images and 5679 windows (20869062 pixels) identical, 43 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
+consistency: 1152 files validated by both validators, 223 messages identical
+consistency: 584 COGs written, 366 byte-identical to GDAL's, 218 value-identical, 584 passed both validators
+consistency: 264 built overview levels compared, 264 identical
 consistency: GeoKeys identical for 15446 EPSG codes
 ```
 
@@ -70,7 +70,7 @@ GEOTIFF_PYTHON=.venv/bin/python GEOTIFF_GDAL_PYTHON=... go test ./consistency/ -
 
 ## The corpus
 
-`gencorpus.py` writes `testdata/corpus.zip`, 1228 files and 11 MB, with what made each
+`gencorpus.py` writes `testdata/corpus.zip`, 1238 files and 12 MB, with what made each
 file in its `manifest.json`:
 
 | Files | What they vary |
@@ -105,6 +105,11 @@ Things GDAL does that no document says, and that this library now does too:
 - **Mode resampling treats signed integers as unsigned**, so with a negative nodata
   value a window with no valid pixel reads as 0, not nodata. Floats do the same with a
   NaN nodata value.
+- **A mask or a nodata value goes before an alpha band** when overviews are built. The
+  alpha band is then its own mask: where it is 0 as a byte, it is left out of its own
+  average or mode.
+- **Four plain `uint8` bands are written as RGB with an alpha band.** `COLORINTERP`
+  items say what the bands are, and they go before the tags.
 - **libtiff's LZMA streams use a delta filter** in front of LZMA2, which the stream
   reader in `github.com/ulikunitz/xz` refuses. `codec` reads the `.xz` container itself.
 - **The old `SubfileType` tag means nothing** to libtiff, and so to GDAL.

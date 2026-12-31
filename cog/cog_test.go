@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -592,6 +593,107 @@ func TestMaskRoundTrip(t *testing.T) {
 	r, err := Validate(context.Background(), st, "f.tif", &ValidateOptions{Full: true})
 	if err != nil || !r.Valid() {
 		t.Errorf("validate: %v %+v", err, r)
+	}
+}
+
+// pixels is a Source with one array and one mask, whatever window it is asked for.
+type pixels struct {
+	fixedSource
+	mask []byte
+}
+
+func (p pixels) ReadMask(_ context.Context, _ int, w geotiff.Window) (*zarr.NDArray, error) {
+	return &zarr.NDArray{Shape: []uint64{uint64(w.Height), uint64(w.Width)}, DataType: maskType, Data: p.mask}, nil
+}
+
+// samples encodes values in a data type.
+func samples(dt string, values ...float64) []byte {
+	var out []byte
+	le := binary.LittleEndian
+	for _, v := range values {
+		switch dt {
+		case "uint8":
+			out = append(out, byte(v))
+		case "uint16":
+			out = le.AppendUint16(out, uint16(v))
+		case "int16":
+			out = le.AppendUint16(out, uint16(int16(v)))
+		case "float32":
+			out = le.AppendUint32(out, math.Float32bits(float32(v)))
+		}
+	}
+	return out
+}
+
+// What an average and a mode of 2 x 2 pixels leave out where the image has an alpha band.
+// Every answer is what the COG drivers of GDAL 3.12.2 and 3.13.3 give for the same image.
+func TestOverviewsWithAlpha(t *testing.T) {
+	nan := math.NaN()
+	grey := []float64{100, 20, 30, 40}
+	alpha := []float64{200, 0, 100, 0}
+	plain := []BandInfo{{ColorInterp: "Gray"}, {ColorInterp: "Undefined"}, {ColorInterp: "Undefined"}, {ColorInterp: "Undefined"}}
+	rgb := geotiff.PhotometricRGB
+	for _, c := range []struct {
+		name          string
+		spec          Spec
+		mask          []byte
+		bands         [][]float64
+		average, mode []float64
+	}{
+		// A nodata value goes before an alpha band, which is then its own mask.
+		{"nodata, uint8", Spec{DataType: "uint8", NoData: 0, Photometric: rgb}, nil,
+			[][]float64{{100, 0, 0, 0}, {0, 100, 0, 0}, {0, 0, 0, 100}, {255, 255, 255, 255}}, []float64{100, 100, 100, 255}, []float64{100, 100, 100, 255}},
+		{"nodata, uint16", Spec{DataType: "uint16", NoData: 7, ExtraSamples: []uint16{2}}, nil,
+			[][]float64{{7, 10, 20, 30}, {600, 0, 200, 0}}, []float64{20, 400}, []float64{10, 600}},
+		// An alpha band can be any band of any type. What is 0 as a byte is invalid.
+		{"nodata, int16", Spec{DataType: "int16", NoData: -1, ExtraSamples: []uint16{2, 0}}, nil,
+			[][]float64{{-1, 10, 20, 30}, {-5, 0, 100, 300}, {-1, -1, 4, 8}}, []float64{20, 200, 6}, []float64{10, 100, 4}},
+		{"nodata, float32", Spec{DataType: "float32", NoData: nan, ExtraSamples: []uint16{1}}, nil,
+			[][]float64{{nan, 1, 2, 6}, {0.25, 0.5, 1, nan}}, []float64{3, 0.75}, []float64{1, 0.5}},
+		// A mask goes first too.
+		{"mask", Spec{DataType: "uint8", Mask: true, Photometric: rgb}, []byte{255, 255, 0, 0},
+			[][]float64{grey, grey, grey, alpha}, []float64{60, 60, 60, 150}, []float64{100, 100, 100, 0}},
+		// Without either, or with a value the type can't hold, the alpha band is the mask.
+		{"alpha alone", Spec{DataType: "uint8", Photometric: rgb}, nil,
+			[][]float64{grey, grey, grey, alpha}, []float64{65, 65, 65, 150}, []float64{100, 100, 100, 0}},
+		{"nodata out of range", Spec{DataType: "uint16", NoData: 70000, ExtraSamples: []uint16{2}}, nil,
+			[][]float64{grey, alpha}, []float64{65, 150}, []float64{100, 200}},
+		{"alpha alone, float32", Spec{DataType: "float32", ExtraSamples: []uint16{2}}, nil,
+			[][]float64{grey, {1, 0, 0, 1}}, []float64{47.5, 0.5}, []float64{100, 0}},
+		// GDAL writes four plain bands of uint8 as RGB with an alpha band, and corrects
+		// that in the colour interpretation.
+		{"four plain bands", Spec{DataType: "uint8", BandInfo: plain}, nil,
+			[][]float64{grey, grey, grey, alpha}, []float64{48, 48, 48, 75}, []float64{100, 100, 100, 0}},
+		{"four plain bands, nodata", Spec{DataType: "uint8", NoData: 20, BandInfo: plain}, nil,
+			[][]float64{grey, grey, grey, {200, 0, 100, 20}}, []float64{57, 57, 57, 100}, []float64{100, 100, 100, 200}},
+	} {
+		for _, method := range []Resampling{Average, Mode} {
+			want := samples(c.spec.DataType, c.average...)
+			if method == Mode {
+				want = samples(c.spec.DataType, c.mode...)
+			}
+			for _, interleave := range []Interleave{Pixel, Band} {
+				if c.spec.Mask && interleave == Band {
+					continue
+				}
+				s := c.spec
+				s.Width, s.Height, s.Bands, s.BlockSize, s.Interleave = 2, 2, len(c.bands), 16, interleave
+				s.Overviews = Overviews{Resampling: method, Count: 1}
+				var data []byte
+				for _, b := range c.bands {
+					data = append(data, samples(s.DataType, b...)...)
+				}
+				nd := &zarr.NDArray{Shape: []uint64{uint64(s.Bands), 2, 2}, DataType: zarr.MustDataType(s.DataType), Data: data}
+				f, _ := open(t, write(t, s, pixels{fixedSource{nd}, c.mask}))
+				got, err := f.Main().Overviews()[0].Read(context.Background(), geotiff.Window{}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got.Data, want) {
+					t.Errorf("%s, %s, %s: got % x, want % x", c.name, method, interleave, got.Data, want)
+				}
+			}
+		}
 	}
 }
 
