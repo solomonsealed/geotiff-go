@@ -31,6 +31,7 @@ package codec
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 )
 
 // The Predictor tag values.
@@ -128,26 +129,120 @@ func ApplyPredictor(data []byte, p PredictorParams) error {
 	return nil
 }
 
+// horAcc adds up the samples of each band along a row. A sample that was stored just
+// before can only be added to after a wait, so the sums of a few bands are in registers,
+// one band after the other. Bytes of up to four bands have faster loops of their own.
 func horAcc(row []byte, stride, size int) {
 	le := binary.LittleEndian
-	d := stride * size
-	switch size {
-	case 1:
-		for i := d; i < len(row); i++ {
-			row[i] += row[i-d]
+	step := stride * size
+	switch {
+	case step >= 16 || size == 1 && step >= 8:
+		addPixels(row, step, size)
+	case size == 1 && stride == 1:
+		addBytes(row)
+	case size == 1 && stride == 2:
+		var a, b byte
+		for i := 0; i <= len(row)-2; i += 2 {
+			p := row[i:][:2]
+			a += p[0]
+			b += p[1]
+			p[0], p[1] = a, b
 		}
-	case 2:
-		for i := d; i+2 <= len(row); i += 2 {
-			le.PutUint16(row[i:], le.Uint16(row[i:])+le.Uint16(row[i-d:]))
+	case size == 1 && stride == 3:
+		var a, b, c byte
+		for i := 0; i <= len(row)-3; i += 3 {
+			p := row[i:][:3]
+			a += p[0]
+			b += p[1]
+			c += p[2]
+			p[0], p[1], p[2] = a, b, c
 		}
-	case 4:
-		for i := d; i+4 <= len(row); i += 4 {
-			le.PutUint32(row[i:], le.Uint32(row[i:])+le.Uint32(row[i-d:]))
+	case size == 1 && stride == 4:
+		var a, b, c, d byte
+		for i := 0; i <= len(row)-4; i += 4 {
+			p := row[i:][:4]
+			a += p[0]
+			b += p[1]
+			c += p[2]
+			d += p[3]
+			p[0], p[1], p[2], p[3] = a, b, c, d
 		}
-	case 8:
-		for i := d; i+8 <= len(row); i += 8 {
-			le.PutUint64(row[i:], le.Uint64(row[i:])+le.Uint64(row[i-d:]))
+	case size == 1:
+		for band := range stride {
+			var a byte
+			for i := band; i < len(row); i += step {
+				a += row[i]
+				row[i] = a
+			}
 		}
+	case size == 2:
+		for band := range stride {
+			var a uint16
+			for i := 2 * band; i <= len(row)-2; i += step {
+				a += le.Uint16(row[i:])
+				le.PutUint16(row[i:], a)
+			}
+		}
+	case size == 4:
+		for band := range stride {
+			var a uint32
+			for i := 4 * band; i <= len(row)-4; i += step {
+				a += le.Uint32(row[i:])
+				le.PutUint32(row[i:], a)
+			}
+		}
+	case size == 8:
+		var a uint64
+		for i := 0; i <= len(row)-8; i += 8 {
+			a += le.Uint64(row[i:])
+			le.PutUint64(row[i:], a)
+		}
+	}
+}
+
+// addBytes adds up the bytes of a row, in words of eight. A loop over single bytes is so
+// short that its speed depends on where in memory it is, and it is slow in WebAssembly.
+func addBytes(row []byte) {
+	le := binary.LittleEndian
+	// Four bytes of a word get 16 bits each. A product with ones then has in each 16 bits
+	// the sum of the bytes up to there.
+	const low, ones = 0x00ff00ff00ff00ff, 0x0001000100010001
+	var a uint64 // the sum so far
+	i := 0
+	for ; i <= len(row)-8; i += 8 {
+		word := row[i : i+8]
+		v := le.Uint64(word)
+		even, odd := (v&low)*ones, (v>>8&low)*ones
+		toEven := a*ones + even + odd<<16 // the sums up to bytes 0, 2, 4 and 6
+		toOdd := a*ones + even + odd      // and up to bytes 1, 3, 5 and 7
+		le.PutUint64(word, toEven&low|toOdd&low<<8)
+		a = toOdd >> 48 & 0xff
+	}
+	for ; i < len(row); i++ {
+		a += uint64(row[i])
+		row[i] = byte(a)
+	}
+}
+
+// addPixels adds each pixel of a row to the next one, in words of eight bytes. A pixel
+// takes step bytes, at least eight, so the bytes to add are not in the same word. It is
+// fastest from 16 bytes on, where they are not in the word stored just before either.
+func addPixels(row []byte, step, size int) {
+	le := binary.LittleEndian
+	// The highest bit of each sample is added apart, so that no sample carries into the
+	// next one in the word.
+	ones := uint64(math.MaxUint64) / (1<<(8*size) - 1) // a 1 in each sample
+	high := ones << (8*size - 1)
+	add := func(a, b uint64) uint64 { return (a&^high + b&^high) ^ (a^b)&high }
+	i := step
+	for ; i <= len(row)-8; i += 8 {
+		to := row[i : i+8]
+		le.PutUint64(to, add(le.Uint64(to), le.Uint64(row[i-step:i-step+8])))
+	}
+	if done := i - (len(row) - 8); done < 8 {
+		// The last word starts with bytes that are done: add 0 to them.
+		to := row[len(row)-8:]
+		le.PutUint64(to, add(le.Uint64(to), le.Uint64(row[len(row)-8-step:])>>(8*done)<<(8*done)))
 	}
 }
 
@@ -156,6 +251,14 @@ func horDiff(row []byte, stride, size int) {
 	d := stride * size
 	switch size {
 	case 1:
+		if stride == 1 {
+			var last byte
+			for i, v := range row {
+				row[i] = v - last
+				last = v
+			}
+			return
+		}
 		for i := len(row) - 1; i >= d; i-- {
 			row[i] -= row[i-d]
 		}
@@ -177,14 +280,28 @@ func horDiff(row []byte, stride, size int) {
 // fpAcc undoes the byte differencing of one row, then gathers the byte planes
 // back into little-endian samples.
 func fpAcc(row, tmp []byte, stride, size int) {
-	for i := stride; i < len(row); i++ {
-		row[i] += row[i-stride]
-	}
+	horAcc(row, stride, 1)
 	copy(tmp, row)
 	n := len(row) / size
-	for i := range n {
-		for b := range size {
-			row[size*i+b] = tmp[(size-b-1)*n+i]
+	plane := func(k int) []byte { return tmp[k*n:][:n] } // the most significant is 0
+	switch size {
+	case 4:
+		a, b, c, d := plane(0), plane(1), plane(2), plane(3)
+		for i := range a {
+			p := row[4*i:][:4]
+			p[0], p[1], p[2], p[3] = d[i], c[i], b[i], a[i]
+		}
+	case 8:
+		a, b, c, d, e, f, g, h := plane(0), plane(1), plane(2), plane(3), plane(4), plane(5), plane(6), plane(7)
+		for i := range a {
+			p := row[8*i:][:8]
+			p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7] = h[i], g[i], f[i], e[i], d[i], c[i], b[i], a[i]
+		}
+	default:
+		for k := range size {
+			for i, v := range plane(size - 1 - k) {
+				row[size*i+k] = v
+			}
 		}
 	}
 }
@@ -194,14 +311,29 @@ func fpAcc(row, tmp []byte, stride, size int) {
 func fpDiff(row, tmp []byte, stride, size int) {
 	copy(tmp, row)
 	n := len(row) / size
-	for i := range n {
-		for b := range size {
-			row[(size-b-1)*n+i] = tmp[size*i+b]
+	plane := func(k int) []byte { return row[k*n:][:n] } // the most significant is 0
+	switch size {
+	case 4:
+		a, b, c, d := plane(0), plane(1), plane(2), plane(3)
+		for i := range a {
+			p := tmp[4*i:][:4]
+			a[i], b[i], c[i], d[i] = p[3], p[2], p[1], p[0]
+		}
+	case 8:
+		a, b, c, d, e, f, g, h := plane(0), plane(1), plane(2), plane(3), plane(4), plane(5), plane(6), plane(7)
+		for i := range a {
+			p := tmp[8*i:][:8]
+			a[i], b[i], c[i], d[i], e[i], f[i], g[i], h[i] = p[7], p[6], p[5], p[4], p[3], p[2], p[1], p[0]
+		}
+	default:
+		for k := range size {
+			to := plane(size - 1 - k)
+			for i := range to {
+				to[i] = tmp[size*i+k]
+			}
 		}
 	}
-	for i := len(row) - 1; i >= stride; i-- {
-		row[i] -= row[i-stride]
-	}
+	horDiff(row, stride, 1)
 }
 
 // SwapBytes reverses the bytes of each sample in place, turning big-endian

@@ -496,6 +496,43 @@ func TestMaskReadWithRepeatedBand(t *testing.T) {
 	}
 }
 
+// Bands can be read in any order, and more than once, out of pixels of any sample size.
+func TestReadPicksBands(t *testing.T) {
+	ctx := context.Background()
+	win := geotiff.Window{Col: 3, Row: 5, Width: 30, Height: 20} // parts of six tiles
+	for _, dt := range []string{"uint8", "int16", "float32", "float64"} {
+		for bands := 2; bands <= 5; bands++ {
+			src := newMemSource(t, 40, 30, bands, dt)
+			data := writeCOG(t, cog.Spec{
+				Width: 40, Height: 30, Bands: bands, DataType: dt, BlockSize: 16,
+				Overviews: cog.Overviews{Mode: cog.OverviewsNone},
+			}, src)
+			f, err := geotiff.Open(ctx, memStore(t, "f.tif", data), "f.tif", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all, _ := src.Read(ctx, 0, win)
+			plane := len(all.Data) / bands
+			for _, list := range [][]int{nil, {bands - 1}, {1, 0, 1}, {bands - 1, 0, 1, 0}} {
+				got, err := f.Main().Read(ctx, win, &geotiff.ReadOptions{Bands: list})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := all.Data
+				if list != nil {
+					want = nil
+					for _, b := range list {
+						want = append(want, all.Data[b*plane:(b+1)*plane]...)
+					}
+				}
+				if !bytes.Equal(got.Data, want) {
+					t.Errorf("%s: bands %v of %d differ", dt, list, bands)
+				}
+			}
+		}
+	}
+}
+
 // dropAt is a store whose reads at one offset fail, as a dropped connection does.
 type dropAt struct {
 	zarr.Store
