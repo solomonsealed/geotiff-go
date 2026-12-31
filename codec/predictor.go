@@ -191,7 +191,7 @@ func horAcc(row []byte, stride, size int) {
 				le.PutUint32(row[i:], a)
 			}
 		}
-	case size == 8:
+	case size == 8: // one band, since the pixels of two have 16 bytes
 		var a uint64
 		for i := 0; i <= len(row)-8; i += 8 {
 			a += le.Uint64(row[i:])
