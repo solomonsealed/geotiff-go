@@ -1,0 +1,14 @@
+# pip is left out: the versions in consistency/requirements.txt are tied to
+# the recordings, and each bump needs a re-record.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /examples/worker
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
