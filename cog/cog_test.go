@@ -1004,8 +1004,10 @@ func TestFullValidationRequests(t *testing.T) {
 			Overviews: Overviews{Mode: OverviewsNone}}, 64 + 5},
 		{"overviews and a mask", Spec{Width: 1024, Height: 1024, Bands: 1, DataType: "uint8", BlockSize: 128,
 			Mask: true, Overviews: Overviews{Resampling: Nearest}}, 2*(64+16+4+1) + 6},
+		{"three bands apart", Spec{Width: 1024, Height: 1024, Bands: 3, DataType: "uint8", BlockSize: 128,
+			Interleave: Band, Overviews: Overviews{Resampling: Nearest}}, 3*(64+16+4+1) + 5},
 	} {
-		_, st := open(t, write(t, tc.spec, newRamp(t, 1024, 1024, 1, "uint8")))
+		_, st := open(t, write(t, tc.spec, newRamp(t, 1024, 1024, tc.spec.Bands, "uint8")))
 		var first *Report
 		for _, concurrency := range []int{1, 8} {
 			cs := &countingStore{Store: st}
@@ -1093,6 +1095,112 @@ func TestFullValidationMessages(t *testing.T) {
 		if got, most := cs.requests.Load(), int64(5+concurrency+1); got > most {
 			t.Errorf("concurrency %d: %d requests, more than %d", concurrency, got, most)
 		}
+	}
+}
+
+// Each band of a band-interleaved image has tiles of its own, and the full check looks at
+// all of them.
+func TestFullValidationOfEveryBand(t *testing.T) {
+	ctx := context.Background()
+	const bands = 3
+	s := Spec{Width: 96, Height: 96, Bands: bands, DataType: "uint8", BlockSize: 32, Interleave: Band,
+		Overviews: Overviews{Resampling: Nearest, Count: 1}}
+	good := write(t, s, newRamp(t, 96, 96, bands, "uint8"))
+	validate := func(data []byte) (*Report, error) {
+		st := zarr.NewMemoryStore()
+		st.Set(ctx, "f.tif", data)
+		return Validate(ctx, st, "f.tif", &ValidateOptions{Full: true})
+	}
+	if r, err := validate(good); err != nil || !r.Valid() {
+		t.Fatalf("the intact file: %v %+v", err, r)
+	}
+	f, _ := open(t, good)
+	for band := range bands {
+		for name, img := range map[string]*geotiff.Image{"main resolution image": f.Main(), "overview 0": f.Main().Overviews()[0]} {
+			off, size, err := img.BlockInfo(ctx, 0, 0, band)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bad := bytes.Clone(good)
+			bad[off-1] ^= 0xff    // the high byte of the leader
+			bad[off+size] ^= 0xff // the first byte of the trailer
+			r, err := validate(bad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{
+				fmt.Sprintf("Band %d of %s: for block (0, 0), size in leader bytes is %d instead of %d", band+1, name, uint32(size)^0xff000000, size),
+				fmt.Sprintf("Band %d of %s: for block (0, 0), trailer bytes are invalid", band+1, name),
+			}
+			if !slices.Equal(r.Errors, want) {
+				t.Errorf("errors %q, want %q", r.Errors, want)
+			}
+		}
+		// The image's bands are the last thing in the file.
+		off, _, err := f.Main().BlockInfo(ctx, 2, 2, band)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := validate(good[:off]); err == nil && r.Valid() {
+			t.Errorf("a file cut off in band %d is valid", band+1)
+		}
+	}
+}
+
+// GDAL can also write the first tile of each band, then the second of each, and so on.
+// The ghost area says INTERLEAVE=BAND there too, and only the metadata says TILE. Without
+// that item, each band has to come after the one before.
+func TestFullValidationOfTileInterleave(t *testing.T) {
+	ctx := context.Background()
+	const bands = 3
+	for _, declared := range []bool{true, false} {
+		s := Spec{Width: 96, Height: 96, Bands: bands, DataType: "uint8", BlockSize: 32, Compress: None, Interleave: Band,
+			Overviews: Overviews{Mode: OverviewsNone}}
+		if declared {
+			s.MetadataDomains = map[string]map[string]string{"IMAGE_STRUCTURE": {"INTERLEAVE": "TILE"}}
+		}
+		data := write(t, s, newRamp(t, 96, 96, bands, "uint8"))
+		f, _ := open(t, data)
+		across, down := f.Main().Blocks()
+		first, size, err := f.Main().BlockInfo(ctx, 0, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Move the tiles, which are all of one size, with their leaders and trailers.
+		offsets, _ := f.Main().Tag(geotiff.TagTileOffsets)
+		moved := bytes.Clone(data)
+		for i := range bands * across * down {
+			tile, band := i%(across*down), i/(across*down)
+			from, to := first+int64(i)*(size+8), first+int64(tile*bands+band)*(size+8)
+			copy(moved[to-4:to+size+4], data[from-4:from+size+4])
+			f.ByteOrder().PutUint32(moved[offsets.Offset+int64(4*i):], uint32(to))
+		}
+		check := func(want ...string) {
+			t.Helper()
+			st := zarr.NewMemoryStore()
+			st.Set(ctx, "f.tif", moved)
+			r, err := Validate(ctx, st, "f.tif", &ValidateOptions{Full: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(r.Errors, want) {
+				t.Errorf("declared %v: errors %q, want %q", declared, r.Errors, want)
+			}
+		}
+		if !declared {
+			check("Band 2 of main resolution image: offset of block (0, 0) is smaller than previous block",
+				"Band 3 of main resolution image: offset of block (0, 0) is smaller than previous block")
+			continue
+		}
+		check()
+		// The trailer of band 2's tile (1, 1).
+		moved[first+int64(4*bands+1)*(size+8)+size] ^= 0xff
+		check("Band 2 of main resolution image: for block (1, 1), trailer bytes are invalid")
+		// Exchange the first tiles of bands 1 and 2, which are alike but for their pixels.
+		moved[first+int64(4*bands+1)*(size+8)+size] ^= 0xff
+		f.ByteOrder().PutUint32(moved[offsets.Offset:], uint32(first+size+8))
+		f.ByteOrder().PutUint32(moved[offsets.Offset+int64(4*across*down):], uint32(first))
+		check("Main resolution image: offset of block (0, 0) is smaller than previous block")
 	}
 }
 
