@@ -370,6 +370,24 @@ func TestLZMADictCode(t *testing.T) {
 	}
 }
 
+// Goroutines that encode ZSTD tiles don't wait for one another: an encoder encodes one
+// block at a time, so each has its own.
+func TestZSTDEncoders(t *testing.T) {
+	for _, level := range []int{1, 3, 9, 22} {
+		a, err := zstdEncoder(level)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := zstdEncoder(level)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a == b {
+			t.Errorf("level %d: two goroutines share an encoder", level)
+		}
+	}
+}
+
 func benchmarkEncode(b *testing.B, comp int) {
 	block := make([]byte, 512*512*2)
 	rng := rand.New(rand.NewPCG(7, 8))

@@ -235,7 +235,8 @@ type Spec struct {
 	Mask bool
 
 	// Concurrency limits the tiles encoded at once; the default is GOMAXPROCS,
-	// which is 1 in a Worker.
+	// which is 1 in a Worker. With ZSTD each takes an encoder of 13 MB, or of
+	// 45 MB from level 10 on.
 	Concurrency int
 	// ReadTiles limits one Source.Read to about this many tiles' worth of pixels. The
 	// default, 0, reads a whole row of tiles at once, which suits most sources. Set
