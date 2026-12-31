@@ -154,7 +154,9 @@ type Overviews struct {
 	// leaves its own behind.
 	TempPrefix string
 	// TempSegment is how much a temporary object holds; the default is 2 MiB. Each
-	// level holds up to this much in memory.
+	// level holds up to this much in memory. With Interleave Band it holds as much for
+	// each band if all bands are read together, because the source is no BandSource or
+	// an alpha band masks the others.
 	TempSegment int
 	// FusedArithmetic says whether float64, int64 and uint64 averages fuse their
 	// multiply-adds, which decides their last bits; see overview.Params. nil follows

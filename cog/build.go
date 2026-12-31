@@ -129,9 +129,6 @@ type tempStream struct {
 }
 
 func (t *tempStream) write(ctx context.Context, data []byte) error {
-	if t.buf == nil {
-		t.buf = make([]byte, 0, t.b.seg)
-	}
 	t.buf = append(t.buf, data...)
 	if len(t.buf) >= t.b.seg {
 		return t.flush(ctx)
@@ -275,18 +272,7 @@ func (b *builder) run(ctx context.Context) error {
 		for i := range bands {
 			bands[i] = i
 		}
-		if err := b.runBands(ctx, bands); err != nil {
-			return err
-		}
-	}
-	for _, lvl := range b.levels {
-		for _, st := range lvl.stream {
-			if err := st.flush(ctx); err != nil {
-				return err
-			}
-			st.release()
-		}
-		lvl.in, lvl.pending, lvl.pendingMask = nil, nil, nil
+		return b.runBands(ctx, bands)
 	}
 	return nil
 }
@@ -359,6 +345,16 @@ func (b *builder) runBands(ctx context.Context, bands []int) error {
 				return err
 			}
 		}
+	}
+	// The streams of these bands are complete. Those of other bands hold nothing.
+	for _, lvl := range b.levels {
+		for _, st := range lvl.stream {
+			if err := st.flush(ctx); err != nil {
+				return err
+			}
+			st.release()
+		}
+		lvl.in, lvl.pending, lvl.pendingMask = nil, nil, nil
 	}
 	return nil
 }
@@ -605,6 +601,7 @@ func (w *writer) copyBuilt(level int) error {
 				}
 			}
 		}
+		st.cur = nil // empty, but at the end of the last object, which it would keep
 	}
 	return nil
 }
