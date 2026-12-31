@@ -109,8 +109,9 @@ exceptions, so that nothing silently differs from GDAL:
 
 - **Overview resampling must be given** when overviews are built. GDAL's default is
   CUBIC, which this library doesn't have.
-- **BigTIFF follows the worst-case size**, with every tile uncompressed. GDAL's default
-  doesn't choose BigTIFF for compressed output.
+- **BigTIFF follows the worst-case size**, with tiles that don't compress. LZW makes
+  those up to 41% larger, so with LZW a file is a BigTIFF from about 3 GB of pixels on,
+  overviews included. GDAL's default doesn't choose BigTIFF for compressed output.
 
 Supplied overviews are written as they are, as GDAL writes them, even when the smallest
 is wider than a tile. `Overviews.Complete` builds the levels below it from that level,

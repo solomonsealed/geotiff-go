@@ -227,7 +227,8 @@ type Spec struct {
 	ExtraSamples []uint16
 
 	// BigTIFF forces BigTIFF or classic TIFF. The default is BigTIFF when the worst
-	// case, with uncompressed tiles, exceeds 4 GiB.
+	// case, with tiles that don't compress, exceeds 4 GiB. Such tiles grow, by up to
+	// 41% under LZW and 20% under PackBits.
 	BigTIFF Choice
 
 	// Mask adds an internal mask: the source must implement MaskSource.
