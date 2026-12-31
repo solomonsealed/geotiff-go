@@ -504,32 +504,36 @@ func (r *reader) copyBlock(ref blockRef, block []byte) {
 	// A chunky block: pick each band's samples out of its pixels.
 	pixel := int(size) * img.bands
 	rowBytes := pixel * w
-	for b, slots := range r.bandSlot {
-		for _, slot := range slots {
-			for row := row0; row < row1; row++ {
-				src := block[(row-blockRow)*rowBytes+(col0-blockCol)*pixel+b*int(size):]
-				dst := out[outRow(slot, row):]
-				switch size {
-				case 1:
-					for i := range n {
-						dst[i] = src[i*pixel]
-					}
-				case 2:
-					for i := range n {
-						p := src[i*pixel : i*pixel+2]
-						d := dst[2*i : 2*i+2]
-						d[0], d[1] = p[0], p[1]
-					}
-				case 4:
-					for i := range n {
-						copy(dst[4*i:4*i+4], src[i*pixel:i*pixel+4])
-					}
-				default:
-					for i := range n {
-						copy(dst[8*i:8*i+8], src[i*pixel:i*pixel+8])
-					}
-				}
-			}
+	for row := row0; row < row1; row++ {
+		for slot, band := range r.bands {
+			src := block[(row-blockRow)*rowBytes+(col0-blockCol)*pixel+band*int(size):]
+			dst := out[outRow(slot, row):][:n*int(size)]
+			pick(dst, src, r.size, pixel)
+		}
+	}
+}
+
+// pick fills dst with samples of size bytes that are pixel bytes apart in src. Each loop
+// has the form that is fast both natively and in WebAssembly, where a copy of a few bytes
+// is a function call.
+func pick(dst, src []byte, size, pixel int) {
+	le := binary.LittleEndian
+	switch size {
+	case 1:
+		for i, j := 0, 0; i < len(dst); i, j = i+1, j+pixel {
+			dst[i] = src[j]
+		}
+	case 2:
+		for i, j := 1, 0; i < len(dst); i, j = i+2, j+pixel {
+			dst[i-1], dst[i] = src[j], src[j+1]
+		}
+	case 4:
+		for i, j := 0, 0; i < len(dst); i, j = i+4, j+pixel {
+			le.PutUint32(dst[i:i+4], le.Uint32(src[j:j+4]))
+		}
+	default:
+		for i, j := 0, 0; i < len(dst); i, j = i+8, j+pixel {
+			le.PutUint64(dst[i:i+8], le.Uint64(src[j:j+8]))
 		}
 	}
 }

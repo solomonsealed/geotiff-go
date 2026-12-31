@@ -303,6 +303,86 @@ func TestPredictors(t *testing.T) {
 	}
 }
 
+// undoByDefinition undoes a predictor as its definition says, byte after byte.
+func undoByDefinition(data []byte, p PredictorParams) {
+	size, n := p.SampleBytes, p.RowBytes
+	for ; len(data) >= n; data = data[n:] {
+		row := data[:n]
+		if p.Predictor == PredictorHorizontal {
+			// A sample is stored as its difference from the one a pixel before it.
+			for i := size * p.Stride; i < n; i += size {
+				carry := 0
+				for b := range size {
+					sum := int(row[i+b]) + int(row[i+b-size*p.Stride]) + carry
+					row[i+b], carry = byte(sum), sum>>8
+				}
+			}
+			continue
+		}
+		// First come the highest bytes of all samples, then the next lower ones and so
+		// on, and each byte is stored as its difference from the one Stride before it.
+		for i := p.Stride; i < n; i++ {
+			row[i] += row[i-p.Stride]
+		}
+		planes := bytes.Clone(row)
+		for i := range row {
+			row[i] = planes[(size-1-i%size)*(n/size)+i/size]
+		}
+	}
+}
+
+// Every sample size, with numbers of bands and lengths of rows on both sides of where
+// the loops change.
+func TestPredictorsByDefinition(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 8))
+	for _, pred := range []int{PredictorHorizontal, PredictorFloatingPoint} {
+		for _, size := range []int{1, 2, 3, 4, 8} {
+			for _, stride := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17} {
+				for _, width := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 1000} {
+					p := PredictorParams{Predictor: pred, RowBytes: size * stride * width, SampleBytes: size, Stride: stride, Float: true}
+					if p.Check() != nil {
+						continue // no predictor for this size
+					}
+					data := make([]byte, 2*p.RowBytes+1) // two rows, and a byte that is in none
+					for i := range data {
+						data[i] = byte(rng.Uint32())
+					}
+					got, want := bytes.Clone(data), bytes.Clone(data)
+					if err := UndoPredictor(got, p); err != nil {
+						t.Fatal(err)
+					}
+					undoByDefinition(want, p)
+					if !bytes.Equal(got, want) {
+						t.Fatalf("%+v: undone to % x, want % x", p, got, want)
+					}
+					if err := ApplyPredictor(got, p); err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(got, data) {
+						t.Fatalf("%+v: applied to % x, want % x", p, got, data)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Undoing a predictor allocates one row at most, however many rows a tile has.
+func TestPredictorAllocations(t *testing.T) {
+	data := make([]byte, 512*2048)
+	for pred, want := range map[int]float64{PredictorHorizontal: 0, PredictorFloatingPoint: 1} {
+		p := PredictorParams{Predictor: pred, RowBytes: 2048, SampleBytes: 4, Stride: 1, Float: true}
+		got := testing.AllocsPerRun(10, func() {
+			if err := UndoPredictor(data, p); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if got != want {
+			t.Errorf("predictor %d: %v allocations for a tile, want %v", pred, got, want)
+		}
+	}
+}
+
 // Worked by hand from the Technical Note's description: one row of two
 // float32s, 1.0 (3f 80 00 00) and 2.0 (40 00 00 00) become the byte planes
 // 3f 40, 80 00, 00 00, 00 00, then differences.
