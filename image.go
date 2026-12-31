@@ -389,13 +389,14 @@ func (img *Image) loadBlocks(ctx context.Context) error {
 		offsetsTag, countsTag = TagTileOffsets, TagTileByteCounts
 	}
 	n := img.blockCount()
-	offsets, err := img.readBlockArray(ctx, offsetsTag, n)
+	both := img.fetchBlockArrays(ctx, offsetsTag, countsTag, n)
+	offsets, err := img.readBlockArray(ctx, offsetsTag, n, both)
 	if err != nil {
 		return err
 	}
 	var counts []uint64
 	if _, ok := img.tag(countsTag); ok {
-		if counts, err = img.readBlockArray(ctx, countsTag, n); err != nil {
+		if counts, err = img.readBlockArray(ctx, countsTag, n, both); err != nil {
 			return err
 		}
 	} else {
@@ -425,10 +426,38 @@ func (img *Image) block(i int64) (offset, count uint64) {
 	return offset, count
 }
 
+// fetchBlockArrays fetches the offset and the byte count array of n blocks with one
+// request, if Open has neither and they lie side by side, as GDAL and libtiff write them.
+// Otherwise it returns nothing, and readBlockArray fetches each. It does so too if the
+// request fails, for the error of the array that can't be read.
+func (img *Image) fetchBlockArrays(ctx context.Context, offsetsTag, countsTag uint16, n int64) segment {
+	f := img.file
+	var start, end, sizes int64
+	for _, id := range []uint16{offsetsTag, countsTag} {
+		t, _ := img.tag(id)
+		size := min(int64(t.Count), n) * typeSize(t.Type)
+		if _, ok := f.cached(t.Offset, size); ok || t.data != nil || size <= 0 {
+			return segment{}
+		}
+		if sizes == 0 {
+			start = t.Offset
+		}
+		start, end, sizes = min(start, t.Offset), max(end, t.Offset+size), sizes+size
+	}
+	if end-start > min(sizes+valueGap, f.opts.Limits.MaxBlockArrayBytes) {
+		return segment{}
+	}
+	data, err := f.fetch(ctx, start, end-start)
+	if err != nil {
+		return segment{}
+	}
+	return segment{start, data}
+}
+
 // readBlockArray reads a block array, as libtiff does: entries past the blocks that
 // exist are ignored. It holds only the entries the file has, so a small file can't
-// ask for much memory by claiming many blocks.
-func (img *Image) readBlockArray(ctx context.Context, id uint16, n int64) ([]uint64, error) {
+// ask for much memory by claiming many blocks. The array may be in fetched already.
+func (img *Image) readBlockArray(ctx context.Context, id uint16, n int64, fetched segment) ([]uint64, error) {
 	t, _ := img.tag(id)
 	size := typeSize(t.Type)
 	switch t.Type {
@@ -442,6 +471,9 @@ func (img *Image) readBlockArray(ctx context.Context, id uint16, n int64) ([]uin
 	}
 	// Fetch first: an array past the end of the file then costs nothing.
 	raw := t.data
+	if raw == nil {
+		raw, _ = fetched.bytes(t.Offset, count*size)
+	}
 	if raw == nil {
 		var err error
 		raw, err = img.file.fetch(ctx, t.Offset, count*size)
