@@ -167,6 +167,14 @@ type segment struct {
 	data []byte
 }
 
+// bytes returns the n bytes at off of the file, if the segment has them.
+func (s segment) bytes(off, n int64) ([]byte, bool) {
+	if off < s.off || off+n > s.off+int64(len(s.data)) {
+		return nil, false
+	}
+	return s.data[off-s.off:][:n], true
+}
+
 // Open reads the structure of the TIFF file at key in st: its header and every
 // IFD, but not the block offset arrays or any tile. A nil opts takes the
 // defaults.
@@ -326,8 +334,8 @@ func (f *File) fetch(ctx context.Context, off, n int64) ([]byte, error) {
 // cached returns the n bytes at off if Open has fetched them already.
 func (f *File) cached(off, n int64) ([]byte, bool) {
 	for _, s := range f.segments {
-		if off >= s.off && off+n <= s.off+int64(len(s.data)) {
-			return s.data[off-s.off : off-s.off+n], true
+		if data, ok := s.bytes(off, n); ok {
+			return data, true
 		}
 	}
 	return nil, false
