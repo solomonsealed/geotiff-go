@@ -7,8 +7,9 @@
 //
 // A reader makes few requests. Open fetches one prefix of the file, which holds
 // every IFD of a file with GDAL's COG layout. A window read fetches only the
-// tiles it touches, merging nearby ones into one request. A malformed file gives
-// an error, never a panic or an allocation past the limits in Limits.
+// tiles it touches, and only the window's rows of uncompressed ones, merging
+// nearby ones into one request. A malformed file gives an error, never a panic or
+// an allocation past the limits in Limits.
 //
 // Writing is in the cog package.
 package geotiff
@@ -77,7 +78,8 @@ type Limits struct {
 	// of one image may take, at 16 bytes per block. The default is 256 MiB,
 	// which is 16 million tiles, or 16 MiB in WebAssembly, which is a million.
 	MaxBlockArrayBytes int64
-	// MaxBlockBytes is the largest decoded tile or strip. The default is
+	// MaxBlockBytes is the largest decoded tile or strip. Of an uncompressed
+	// one, only the rows of the window are read and count. The default is
 	// 1 GiB, or 32 MiB in WebAssembly.
 	MaxBlockBytes int64
 	// MaxDecodedBytes is the largest result of one read. The default is
