@@ -54,8 +54,8 @@ type Params struct {
 // Codec encodes and decodes one block of a TIFF image.
 type Codec interface {
 	// Decode decodes src into dst, which has exactly the block's decoded
-	// size. It returns an error if src holds too little data; data beyond
-	// len(dst) is ignored, as libtiff ignores it.
+	// size. It returns an error if src holds too little data or is found to
+	// be damaged. More data than len(dst) is no error, as in libtiff.
 	Decode(dst, src []byte, p Params) error
 	// Encode appends the encoded form of src to dst.
 	Encode(dst, src []byte, p Params) ([]byte, error)

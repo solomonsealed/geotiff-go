@@ -6,7 +6,9 @@ GDAL's own `validate_cloud_optimized_geotiff.py` through `oracle.py`, a small
 JSON-lines server, and require that:
 
 - **both succeed or both fail**: a file GDAL refuses to open, Go refuses too, and a
-  read GDAL can't finish, Go can't either;
+  read GDAL can't finish, Go can't either. One difference is on purpose. When the data
+  of a Deflate block goes on past the block and then breaks off or has a wrong checksum,
+  Go returns an error. GDAL returns the block, whose pixels are mostly wrong;
 - **reads are identical**: every pixel of every IFD, bit for bit, NaN payloads
   included, with masks, nodata, transforms, EPSG codes, metadata items and the offset
   and size of every block;
