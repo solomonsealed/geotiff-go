@@ -65,27 +65,21 @@ func zstdDecodePrefix(dst, src []byte) error {
 	return nil
 }
 
-var (
-	zstdEncodersMu sync.Mutex
-	zstdEncoders   = map[zstd.EncoderLevel]*zstd.Encoder{}
-)
+// zstdEncoders holds the encoders that are not in use, by level. An encoder encodes one
+// block at a time, so each goroutine takes one of its own.
+var zstdEncoders [zstd.SpeedBestCompression + 1]sync.Pool
 
+// zstdEncoder returns an encoder for the caller alone, who gives it back to the pool of
+// its level.
 func zstdEncoder(level int) (*zstd.Encoder, error) {
 	l := zstd.EncoderLevelFromZstd(level)
-	zstdEncodersMu.Lock()
-	defer zstdEncodersMu.Unlock()
-	if e, ok := zstdEncoders[l]; ok {
+	if e, ok := zstdEncoders[l].Get().(*zstd.Encoder); ok {
 		return e, nil
 	}
-	e, err := zstd.NewWriter(nil,
+	return zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(l),
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithLowerEncoderMem(true))
-	if err != nil {
-		return nil, err
-	}
-	zstdEncoders[l] = e
-	return e, nil
 }
 
 func (zstdCodec) Encode(dst, src []byte, p Params) ([]byte, error) {
@@ -100,5 +94,6 @@ func (zstdCodec) Encode(dst, src []byte, p Params) ([]byte, error) {
 	if err != nil {
 		return dst, err
 	}
+	defer zstdEncoders[zstd.EncoderLevelFromZstd(level)].Put(e)
 	return e.EncodeAll(src, dst), nil
 }
