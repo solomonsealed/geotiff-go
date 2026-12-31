@@ -18,10 +18,10 @@ binaries.
 It is checked against GDAL, the way zarr-go is checked against zarr-python:
 
 ```
-consistency: 1228 files, 1872 IFDs, 8720 block offsets and sizes, 1857 images and 5571 windows (20504268 pixels) identical, 37 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
-consistency: 1142 files validated by both validators, 223 messages identical
-consistency: 574 COGs written, 358 byte-identical to GDAL's, 216 value-identical, 574 passed both validators
-consistency: 244 built overview levels compared, 244 identical
+consistency: 1238 files, 1908 IFDs, 8888 block offsets and sizes, 1893 images and 5679 windows (20869062 pixels) identical, 43 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
+consistency: 1152 files validated by both validators, 223 messages identical
+consistency: 584 COGs written, 366 byte-identical to GDAL's, 218 value-identical, 584 passed both validators
+consistency: 264 built overview levels compared, 264 identical
 consistency: GeoKeys identical for 15446 EPSG codes
 ```
 

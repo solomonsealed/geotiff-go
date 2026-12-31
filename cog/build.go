@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"strings"
 
 	geotiff "github.com/solomonsealed/geotiff-go"
 	"github.com/solomonsealed/geotiff-go/cog/overview"
@@ -27,33 +28,46 @@ type builder struct {
 	seg    int
 	from   int           // the level read; the levels after it are built
 	levels []*buildLevel // [0] builds level from+1
-	alpha  int           // the band that masks the others, or -1
+
+	alpha   int    // the band that masks the others, or -1
+	ownMask []bool // for each band, whether it is an alpha band that masks itself
 }
 
-// alphaBand returns the band GDAL takes as the bands' mask: an alpha band, the second
-// of two or the fourth of four. An explicit mask comes first.
-func alphaBand(s *Spec, p *plan) int {
-	if s.Mask {
-		return -1
+// chooseMask picks what marks the bands' invalid pixels, as GDAL does: the image's mask,
+// or else the nodata value if their type can hold it, or else an alpha band, the second
+// of two or the fourth of four. If there is any of these, an alpha band is its own mask.
+func (b *builder) chooseMask() {
+	s := b.w.spec
+	extras := b.w.plan.extraSamples()
+	// A band's colour interpretation, where it has one, goes before the ExtraSamples tag.
+	isAlpha := func(band int) bool {
+		if len(s.BandInfo) > 0 && s.BandInfo[band].ColorInterp != "" {
+			return strings.EqualFold(s.BandInfo[band].ColorInterp, "Alpha")
+		}
+		i := band - (s.Bands - len(extras))
+		return i >= 0 && (extras[i] == 1 || extras[i] == 2)
 	}
-	extras := p.extraSamples()
-	if len(extras) == 0 || (extras[len(extras)-1] != 1 && extras[len(extras)-1] != 2) {
-		return -1
+	b.alpha, b.ownMask = -1, make([]bool, s.Bands)
+	if !s.Mask && !b.levels[0].step.HasNoDataMask() {
+		if (s.Bands != 2 && s.Bands != 4) || (s.DataType != "uint8" && s.DataType != "uint16") || !isAlpha(s.Bands-1) {
+			return
+		}
+		b.alpha = s.Bands - 1
 	}
-	if (s.Bands == 2 || s.Bands == 4) && (s.DataType == "uint8" || s.DataType == "uint16") {
-		return s.Bands - 1
+	for band := range b.ownMask {
+		b.ownMask[band] = isAlpha(band)
 	}
-	return -1
 }
 
 // buildLevel builds one overview level from the rows of the level above.
 type buildLevel struct {
-	index    int // the plan's level
-	step     *overview.Step
-	maskStep *overview.Step
-	srcW     int
-	img      *tiffImage
-	mask     *tiffImage
+	index     int // the plan's level
+	step      *overview.Step
+	alphaStep *overview.Step // for a band that is its own mask
+	maskStep  *overview.Step
+	srcW      int
+	img       *tiffImage
+	mask      *tiffImage
 
 	next   int // the next destination row to build
 	in     *rowBuffer
@@ -218,10 +232,13 @@ func newBuilder(w *writer, from int) (*builder, error) {
 			return nil, err
 		}
 		lvl := &buildLevel{index: i, step: step, srcW: srcW, img: l.image, mask: l.mask}
+		params.IsMask = true
+		if lvl.alphaStep, err = overview.New(params); err != nil {
+			return nil, err
+		}
 		if l.mask != nil {
 			params.DataType = "uint8"
 			params.NoData = nil
-			params.IsMask = true
 			params.Bands = 1
 			if lvl.maskStep, err = overview.New(params); err != nil {
 				return nil, err
@@ -245,7 +262,7 @@ func newBuilder(w *writer, from int) (*builder, error) {
 func (b *builder) run(ctx context.Context) error {
 	w := b.w
 	_, bandSource := w.src.(BandSource)
-	b.alpha = alphaBand(w.spec, w.plan)
+	b.chooseMask()
 	// An alpha band is the other bands' mask, so they can't go one at a time.
 	if w.plan.levels[0].image.planar && bandSource && b.alpha < 0 {
 		for band := range w.spec.Bands {
@@ -396,12 +413,14 @@ func (b *builder) feed(ctx context.Context, k int, bands []int, rows int, planes
 		alphaMask := alphaRows(b.alpha, bands, lvl.in.planes, srcOff, srcLen, size)
 		err := parallel(ctx, len(bands), b.w.concurrency, func(i int) error {
 			dst := make([]byte, (dy1-dy0)*img.width*size)
-			// An alpha band masks itself too.
-			mask := srcMask
-			if alphaMask != nil {
+			step, mask := lvl.step, srcMask
+			switch {
+			case b.ownMask[bands[i]]:
+				step, mask = lvl.alphaStep, nil
+			case alphaMask != nil:
 				mask = alphaMask
 			}
-			if err := lvl.step.Resample(dst, dy0, dy1, lvl.in.planes[i][srcOff:srcOff+srcLen], mask); err != nil {
+			if err := step.Resample(dst, dy0, dy1, lvl.in.planes[i][srcOff:srcOff+srcLen], mask); err != nil {
 				return err
 			}
 			dstPlanes[i] = dst
