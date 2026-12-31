@@ -1139,6 +1139,36 @@ func TestSpecFromImageRoundTrip(t *testing.T) {
 	}
 }
 
+// SpecFromImage takes every GDAL_NODATA text that Image.NoData takes. It gives a number
+// that the data type can hold, and the exact one for 64-bit integers.
+func TestSpecFromImageNoData(t *testing.T) {
+	const placeholder = "-1234567890123456789"
+	for _, c := range []struct {
+		dt, text string
+		want     any
+	}{
+		{"float32", "-9999.8999999999996", -9999.900390625},
+		{"float64", "-9999.8999999999996", -9999.9},
+		{"float32", "1.#QNAN", math.NaN()}, // NaN from an old Windows runtime
+		{"float32", "", nil},
+		{"int64", "-9007199254740993", int64(-9007199254740993)},
+		{"uint64", "18446744073709551615", uint64(math.MaxUint64)},
+	} {
+		data := write(t, Spec{Width: 16, Height: 16, Bands: 1, DataType: c.dt, BlockSize: 16, NoData: int64(-1234567890123456789)}, newRamp(t, 16, 16, 1, c.dt))
+		if bytes.Count(data, []byte(placeholder)) != 1 {
+			t.Fatal("no tag to change")
+		}
+		text := append([]byte(c.text), make([]byte, len(placeholder)-len(c.text))...)
+		f, _ := open(t, bytes.Replace(data, []byte(placeholder), text, 1))
+		s, err := SpecFromImage(f.Main())
+		if err != nil {
+			t.Errorf("GDAL_NODATA %q of a %s image: %v", c.text, c.dt, err)
+		} else if fmt.Sprintf("%T %v", s.NoData, s.NoData) != fmt.Sprintf("%T %v", c.want, c.want) {
+			t.Errorf("GDAL_NODATA %q of a %s image: %T %v, want %T %v", c.text, c.dt, s.NoData, s.NoData, c.want, c.want)
+		}
+	}
+}
+
 // A palette image is refused, and not copied as indices without their colours.
 func TestSpecFromImagePalette(t *testing.T) {
 	s := Spec{Width: 16, Height: 16, Bands: 1, DataType: "uint8", BlockSize: 16}

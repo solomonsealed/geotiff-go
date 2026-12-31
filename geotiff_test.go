@@ -789,6 +789,44 @@ func TestAreaOrPointNeedsTheRasterTypeKey(t *testing.T) {
 	}
 }
 
+// The nodata value of a float32 image has to equal its nodata pixels, and an empty tag
+// is no value. The wanted values are those of GDAL 3.13.3.
+func TestNoDataIsRoundedForFloat32(t *testing.T) {
+	le := binary.LittleEndian
+	for _, c := range []struct {
+		text string
+		want float64
+		ok   bool
+	}{
+		{"-9999.8999999999996", -9999.900390625, true},
+		{"0.10000000000000001", 0.10000000149011612, true},
+		{"1e+20", 1.0000000200408773e+20, true},
+		{"16777217", 16777216, true},
+		{"-3.4028235e+38", -math.MaxFloat32, true}, // the shortest text for it
+		{"-1.7976931348623157e+308", math.Inf(-1), true},
+		{"1e-50", 0, true},
+		{"nan", math.NaN(), true},
+		{"inf", math.Inf(1), true},
+		{"", 0, false},
+	} {
+		const tailAt = 8 + 2 + 7*12 + 4
+		text := append([]byte(c.text), make([]byte, 5)...) // more than fits in the entry
+		file := classicIFD([][3]uint32{
+			{256, 1, 1}, {257, 1, 1}, {258, 1, 32}, {273, 1, tailAt}, {279, 1, 4}, {339, 1, 3},
+			{42113, uint32(len(text)), tailAt + 4},
+		}, map[int]uint16{6: 2}, append(le.AppendUint32(nil, 0), text...))
+		f, err := geotiff.Open(context.Background(), memStore(t, "a", file), "a", nil)
+		if err != nil {
+			t.Fatalf("%q: %v", c.text, err)
+		}
+		img := f.Main()
+		got, ok := img.NoData()
+		if ok != c.ok || got != c.want && !(math.IsNaN(got) && math.IsNaN(c.want)) {
+			t.Errorf("GDAL_NODATA %q of a %s image: %v, %v; want %v, %v", c.text, img.DataType(), got, ok, c.want, c.ok)
+		}
+	}
+}
+
 // GeoKeys that all refer to the same values don't multiply them. Open reads the
 // two tags, which are far below the limits, and the image's first GeoKey call
 // used to copy the doubles once per key: 8.6 GB for 16384 keys of 65535 values.

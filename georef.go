@@ -120,15 +120,20 @@ func (img *Image) NoDataText() (string, bool) {
 	return "", false
 }
 
-// NoData returns the GDAL_NODATA tag's value, which applies to all bands. An
-// int64 or uint64 value that a float64 can't hold exactly is rounded; NoDataText
-// has the exact text.
+// NoData returns the GDAL_NODATA tag's value, which applies to all bands. As in
+// GDAL, an empty tag is no value, and a float32 image's value is rounded to float32,
+// so that it equals the image's nodata pixels. An int64 or uint64 value that a
+// float64 can't hold exactly is rounded too; NoDataText has the exact text.
 func (img *Image) NoData() (float64, bool) {
 	s, ok := img.NoDataText()
-	if !ok {
+	if !ok || s == "" {
 		return 0, false
 	}
-	return parseFloatPrefix(s), true
+	v := parseFloatPrefix(s)
+	if img.dataType == "float32" {
+		v = float64(float32(v))
+	}
+	return v, true
 }
 
 // fillElement returns the bytes a block that was never written reads as: the

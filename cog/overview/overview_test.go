@@ -139,6 +139,18 @@ func TestFloatNaN(t *testing.T) {
 	}
 }
 
+// The lowest float32 is often written as -3.4028235e+38, which as a float64 is lower
+// still. It marks nodata pixels all the same, as in GDAL.
+func TestLowestFloat32NoData(t *testing.T) {
+	const nd = -math.MaxFloat32
+	for m, want := range map[Method]float32{Average: 3, Mode: 2} {
+		got := run(t, Params{Method: m, DataType: "float32", SrcWidth: 2, SrcHeight: 2, DstWidth: 1, DstHeight: 1, NoData: -3.4028235e+38}, f32s(nd, nd, 2, 4), nil)
+		if v := math.Float32frombits(binary.LittleEndian.Uint32(got)); v != want {
+			t.Errorf("%s: got %v, want %v", m, v, want)
+		}
+	}
+}
+
 func TestRounding(t *testing.T) {
 	// Through float32, half away from zero.
 	i16 := func(v ...int16) []byte {

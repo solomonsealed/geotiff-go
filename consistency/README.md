@@ -99,6 +99,9 @@ Things GDAL does that no document says, and that this library now does too:
   compression, not by the actual sizes, and a single tile's are always wide.
 - **Metadata values are escaped twice** when written and unescaped twice when read.
 - **Overview IFDs carry `GDAL_NODATA`, except for `int64` and `uint64`.**
+- **A `float32` file's nodata value is rounded to `float32`** when GDAL reads the tag, so
+  that it equals the pixels: `1e39` is infinity. An empty tag is no value, and a text that
+  is no number is 0.
 - **Mode resampling treats signed integers as unsigned**, so with a negative nodata
   value a window with no valid pixel reads as 0, not nodata. Floats do the same with a
   NaN nodata value.
