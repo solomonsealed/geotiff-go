@@ -237,6 +237,13 @@ def gen_cog_options(c):
         with rasterio.open(out, "w", driver="COG", width=w, height=h, count=1, dtype="uint8", transform=transform, compress="LZW", blocksize=COG_BLOCK, overview_resampling="NEAREST") as d:
             d.write(pixels("uint8", 1, h, w, seed=seed_of("opts", name)))
             d.update_tags(AREA_OR_POINT="Point")
+    # With a vertical CRS, GDAL keeps the scale and offset of one band in the location
+    # tags, and 1 and 0 if it has none. A band without a unit has the CRS's in GDAL.
+    for name, bands, scales, offsets in (("cogcrs_vertical.tif", 1, (1.0,), (0.0,)), ("cogcrs_vertical_scale.tif", 1, (0.1,), (-5.0,)), ("cogcrs_vertical_bands.tif", 2, (0.1, 1.0), (-5.0, 7.0))):
+        out = c.add(name, "cog", dtype="int16", bands=bands, compress="LZW", predictor=1, blocksize=COG_BLOCK, resampling="NEAREST")
+        with rasterio.open(out, "w", driver="COG", width=w, height=h, count=bands, dtype="int16", crs="EPSG:5555", transform=UTM, compress="LZW", blocksize=COG_BLOCK, overview_resampling="NEAREST") as d:
+            d.write(pixels("int16", bands, h, w, seed=seed_of("opts", name)))
+            d.scales, d.offsets, d.units = scales, offsets, ("m",) * bands
     make(
         "coggeo_userdefined.tif",
         dict(crs="+proj=lcc +lat_1=30 +lat_2=60 +lat_0=45 +lon_0=-100 +x_0=10 +y_0=20 +datum=WGS84 +units=m", transform=from_origin(1000, 2000, 30, 30)),

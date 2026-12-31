@@ -174,7 +174,8 @@ type BandInfo struct {
 	ColorInterp string
 	// Scale and Offset are written together if either is set, as GDAL writes
 	// them, with nil meaning 1 and 0. GDAL writes them only if they differ from
-	// those values.
+	// those values. For one band with a vertical CRS they are the Z values of
+	// ModelPixelScale and ModelTiepoint, also as in GDAL.
 	Scale, Offset *float64
 	Metadata      map[string]string
 }

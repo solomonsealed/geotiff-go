@@ -303,8 +303,12 @@ func (img *Image) BandMetadata(band int, domain string) map[string]string {
 	return out
 }
 
-// Scale returns a band's scale, the item with role "scale" in GDAL's metadata.
+// Scale returns a band's scale: the item with role "scale" in GDAL's metadata, or the
+// Z value of ModelPixelScale, where GDAL keeps it for one band with a vertical CRS.
 func (img *Image) Scale(band int) (float64, bool) {
+	if v, _, ok := img.verticalScale(); ok && band == 0 {
+		return v, true
+	}
 	s, ok := img.bandRole(band, "scale")
 	if !ok {
 		return 0, false
@@ -312,8 +316,12 @@ func (img *Image) Scale(band int) (float64, bool) {
 	return parseFloatPrefix(s), true
 }
 
-// Offset returns a band's offset, the item with role "offset" in GDAL's metadata.
+// Offset returns a band's offset: the item with role "offset" in GDAL's metadata, or
+// the Z value of ModelTiepoint if Scale is that of ModelPixelScale.
 func (img *Image) Offset(band int) (float64, bool) {
+	if _, v, ok := img.verticalScale(); ok && band == 0 {
+		return v, true
+	}
 	s, ok := img.bandRole(band, "offset")
 	if !ok {
 		return 0, false

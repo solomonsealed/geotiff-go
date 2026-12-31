@@ -864,6 +864,81 @@ func TestNoDataIsRoundedForFloat32(t *testing.T) {
 	}
 }
 
+// GDAL keeps the scale and offset of one band with a vertical CRS in the Z values of
+// ModelPixelScale and ModelTiepoint. The wanted values are those of GDAL 3.13.3,
+// except for the scales of 0 and NaN.
+func TestScaleWithVerticalCRS(t *testing.T) {
+	const (
+		model, geodetic, projected = geokeys.GTModelType, geokeys.GeodeticCRS, geokeys.ProjectedCRS
+		vertical, datum, units     = geokeys.VerticalCRS, geokeys.VerticalDatum, geokeys.VerticalUnits
+		items                      = `<Item name="OFFSET" sample="0" role="offset">9</Item><Item name="SCALE" sample="0" role="scale">0.3</Item>`
+	)
+	for name, c := range map[string]struct {
+		minor         uint16   // 1 for GeoTIFF 1.1
+		keys          []uint16 // each ID and its value
+		z             []float64
+		bands         int
+		items         string
+		scale, offset float64 // 1 and 0 for none
+	}{
+		"projected":             {1, []uint16{model, 1, projected, 32633, vertical, 5773}, []float64{0.1, 0, 5}, 1, "", 0.1, 5},
+		"geographic":            {1, []uint16{model, 2, geodetic, 4326, vertical, 32767}, []float64{0.01, 0, -100}, 1, "", 0.01, -100},
+		"only a vertical datum": {1, []uint16{model, 1, projected, 32633, datum, 5171}, []float64{0.1, 0, 0}, 1, "", 0.1, 0},
+		"only a vertical unit":  {1, []uint16{model, 1, projected, 32633, units, 9001}, []float64{1, 0, 5}, 1, "", 1, 5},
+		"a tiepoint above 0":    {1, []uint16{model, 1, projected, 32633, vertical, 5773}, []float64{0.5, 2, 5}, 1, "", 0.5, 4},
+		"items as well":         {1, []uint16{model, 1, projected, 32633, vertical, 5773}, []float64{0.1, 0, 5}, 1, items, 0.1, 5},
+		"items alone":           {1, []uint16{model, 1, projected, 32633, vertical, 5773}, []float64{0, 0, 0}, 1, items, 0.3, 9},
+		"no Z of the pixels":    {1, []uint16{model, 1, projected, 32633, vertical, 5773}, nil, 1, items, 0.3, 9},
+		"two bands":             {1, []uint16{model, 1, projected, 32633, vertical, 5773}, []float64{0.1, 0, 5}, 2, items, 0.3, 9},
+		"no vertical CRS":       {1, []uint16{model, 1, projected, 32633}, []float64{0.1, 0, 5}, 1, "", 1, 0},
+		"a private code":        {1, []uint16{model, 1, projected, 32633, vertical, 40000}, []float64{0.1, 0, 5}, 1, "", 1, 0},
+		"geocentric":            {1, []uint16{model, 3, geodetic, 4978, vertical, 5773}, []float64{0.1, 0, 5}, 1, "", 1, 0},
+		"GeoTIFF 1.0":           {0, []uint16{model, 1, projected, 32633, vertical, 5773}, []float64{0.1, 0, 5}, 1, "", 1, 0},
+		"a scale of 0":          {1, []uint16{model, 1, projected, 32633, vertical, 5773}, []float64{0, 0, 5}, 1, items, 0.3, 9},
+		"a scale of NaN":        {1, []uint16{model, 1, projected, 32633, vertical, 5773}, []float64{math.NaN(), 0, 5}, 1, "", 1, 0},
+	} {
+		pixel, tie := []float64{10, 10}, []float64{0, 0, 0, 5e5, 5e6, 5}
+		if c.z != nil {
+			pixel, tie[2], tie[5] = append(pixel, c.z[0]), c.z[1], c.z[2]
+		}
+		dir := []uint16{1, 1, c.minor, uint16(len(c.keys) / 2)}
+		for key := range slices.Chunk(c.keys, 2) {
+			dir = append(dir, key[0], 0, 1, key[1])
+		}
+		xml := []byte("<GDALMetadata>" + c.items + "</GDALMetadata>\x00")
+
+		bands := uint32(c.bands)
+		entries := [][3]uint32{{256, 1, 1}, {257, 1, 1}, {258, bands, 8 | 8<<16}, {273, 1, 8}, {277, 1, bands}, {279, 1, bands}}
+		types := map[int]uint16{2: 3}
+		const tailAt = 8 + 2 + 10*12 + 4
+		var tail []byte
+		add := func(id uint32, typ uint16, n int, values any) {
+			types[len(entries)] = typ
+			entries = append(entries, [3]uint32{id, uint32(n), uint32(tailAt + len(tail))})
+			tail, _ = binary.Append(tail, binary.LittleEndian, values)
+		}
+		add(33550, 12, len(pixel), pixel)
+		add(33922, 12, len(tie), tie)
+		add(34735, 3, len(dir), dir)
+		add(42112, 2, len(xml), xml)
+		f, err := geotiff.Open(context.Background(), memStore(t, "a", classicIFD(entries, types, tail)), "a", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		img := f.Main()
+		scale, ok := img.Scale(0)
+		if !ok {
+			scale = 1
+		}
+		if offset, _ := img.Offset(0); scale != c.scale || offset != c.offset {
+			t.Errorf("%s: scale %v and offset %v, want %v and %v", name, scale, offset, c.scale, c.offset)
+		}
+		if _, ok := img.Scale(1); ok {
+			t.Errorf("%s: a second band has a scale", name)
+		}
+	}
+}
+
 // GeoKeys that all refer to the same values don't multiply them. Open reads the
 // two tags, which are far below the limits, and the image's first GeoKey call
 // used to copy the doubles once per key: 8.6 GB for 16384 keys of 65535 values.

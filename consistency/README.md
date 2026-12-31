@@ -44,9 +44,9 @@ A run takes about two minutes, nearly all of it `TestEPSGTable`, and ends with:
 
 ```
 consistency: live, against oracle.py
-consistency: 1238 files, 1908 IFDs, 8888 block offsets and sizes, 1893 images and 5679 windows (20869062 pixels) identical, 43 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
-consistency: 1152 files validated by both validators, 223 messages identical
-consistency: 584 COGs written, 366 byte-identical to GDAL's, 218 value-identical, 584 passed both validators
+consistency: 1241 files, 1914 IFDs, 8903 block offsets and sizes, 1899 images and 5697 windows (20908711 pixels) identical, 43 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
+consistency: 1155 files validated by both validators, 223 messages identical
+consistency: 587 COGs written, 369 byte-identical to GDAL's, 218 value-identical, 587 passed both validators
 consistency: 264 built overview levels compared, 264 identical
 consistency: GeoKeys identical for 15446 EPSG codes
 ```
@@ -72,14 +72,14 @@ GEOTIFF_PYTHON=.venv/bin/python GEOTIFF_GDAL_PYTHON=... go test ./consistency/ -
 
 ## The corpus
 
-`gencorpus.py` writes `testdata/corpus.zip`, 1238 files and 12 MB, with what made each
+`gencorpus.py` writes `testdata/corpus.zip`, 1241 files and 12 MB, with what made each
 file in its `manifest.json`:
 
 | Files | What they vary |
 |---|---|
 | `m_*` | Data type x compression x predictor x layout (strips, tiles, COG) x interleave, with byte order and BigTIFF rotating through them |
 | `cogov_*` | COGs with overviews, for every data type, compression and predictor, and in both interleaves |
-| `cogcrs_*`, `coggeo_*`, `cogmeta_*`, `cogbands_*`, `cognd_*`, `cogblock_*`, `coglevel_*`, `cogovr_*` | What a `Spec` can ask for: CRSs, GeoTIFF 1.1, rotated and south-up transforms, pixel-is-point with and without a CRS, metadata, photometric, nodata formats, block sizes, levels, overview modes, a side over 65535 |
+| `cogcrs_*`, `coggeo_*`, `cogmeta_*`, `cogbands_*`, `cognd_*`, `cogblock_*`, `coglevel_*`, `cogovr_*` | What a `Spec` can ask for: CRSs, also with heights, GeoTIFF 1.1, rotated and south-up transforms, pixel-is-point with and without a CRS, metadata, photometric, nodata formats, block sizes, levels, overview modes, a side over 65535 |
 | `ov_*` | Built overviews: every data type and method, odd sizes, nodata, masks, alpha, band interleave |
 | `sparse_*` | Tiles never written, which read as nodata, including 64-bit values a double can't hold |
 | `mask_*`, `cogmask_*` | Internal masks |
@@ -100,6 +100,10 @@ Things GDAL does that no document says, and that this library now does too:
 - **Byte counts are SHORT, LONG or LONG8** by the uncompressed tile size and the
   compression, not by the actual sizes, and a single tile's are always wide.
 - **Metadata values are escaped twice** when written and unescaped twice when read.
+- **The scale and offset of one band with a vertical CRS are in the location tags**, as
+  the Z values of `ModelPixelScale` and `ModelTiepoint`, and not in `GDAL_METADATA`. GDAL
+  finds them there only with GeoTIFF 1.1 keys, so with 1.0 keys this library leaves them
+  in `GDAL_METADATA`.
 - **Overview IFDs carry `GDAL_NODATA`, except for `int64` and `uint64`.**
 - **A `float32` file's nodata value is rounded to `float32`** when GDAL reads the tag, so
   that it equals the pixels: `1e39` is infinity. An empty tag is no value, and a text that

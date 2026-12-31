@@ -521,6 +521,77 @@ func TestGeorefVariants(t *testing.T) {
 	}
 }
 
+// With one band and a vertical CRS, the scale and offset are the Z values of
+// ModelPixelScale and ModelTiepoint, as in GDAL's files. Where GDAL would not find
+// them there, they are in its metadata. They read back, and a copy is the same file.
+func TestScaleWithVerticalCRS(t *testing.T) {
+	scale, offset, zero, inf := 0.1, -5.0, 0.0, math.Inf(1)
+	userKeys := func(vertical, datum uint16) *geokeys.Directory {
+		return &geokeys.Directory{Version: 1, Revision: 1, Minor: 1, Keys: []geokeys.Key{
+			{ID: geokeys.GTModelType, Short: []uint16{geokeys.ModelGeographic}},
+			{ID: geokeys.GTRasterType, Short: []uint16{geokeys.RasterPixelIsArea}},
+			{ID: geokeys.GeodeticCRS, Short: []uint16{4326}},
+			{ID: geokeys.VerticalCRS, Short: []uint16{vertical}},
+			{ID: geokeys.VerticalDatum, Short: []uint16{datum}},
+		}}
+	}
+	for name, c := range map[string]struct {
+		edit func(*Spec)
+		z    []float64 // of ModelPixelScale and ModelTiepoint
+	}{
+		"a known vertical CRS":  {func(*Spec) {}, []float64{0.1, -5}},
+		"a user-defined one":    {func(s *Spec) { s.GeoKeys = userKeys(geokeys.UserDefined, 5171) }, []float64{0.1, -5}},
+		"no scale":              {func(s *Spec) { s.BandInfo[0].Scale = nil }, []float64{1, -5}},
+		"neither":               {func(s *Spec) { s.BandInfo = nil }, []float64{1, 0}},
+		"no vertical CRS":       {func(s *Spec) { s.EPSG = 4326 }, []float64{0, 0}},
+		"a 3-D CRS":             {func(s *Spec) { s.EPSG = 4979 }, []float64{0, 0}},
+		"an ellipsoid":          {func(s *Spec) { s.GeoKeys = userKeys(geokeys.UserDefined, 6030) }, []float64{0, 0}},
+		"an unknown code":       {func(s *Spec) { s.GeoKeys = userKeys(1234, 5171) }, []float64{0, 0}},
+		"an engineering CRS":    {func(s *Spec) { s.GeoKeys = userKeys(5800, 5171) }, []float64{0, 0}},
+		"GeoTIFF 1.0":           {func(s *Spec) { s.GeoTIFFVersion = "1.0" }, []float64{0, 0}},
+		"two bands":             {func(s *Spec) { s.Bands, s.BandInfo = 2, append(s.BandInfo, BandInfo{}) }, []float64{0, 0}},
+		"a scale of 0":          {func(s *Spec) { s.BandInfo[0].Scale = &zero }, []float64{0, 0}},
+		"an infinite offset":    {func(s *Spec) { s.BandInfo[0].Offset = &inf }, []float64{0, 0}},
+		"a rotation, no Z tags": {func(s *Spec) { s.Transform[2] = 0.01 }, nil},
+	} {
+		s := Spec{
+			Width: 16, Height: 16, Bands: 1, DataType: "int16", BlockSize: 16,
+			EPSG: 9707, GeoTIFFVersion: "1.1", Transform: [6]float64{10, 0.01, 0, 50, 0, -0.01}, // WGS 84 with EGM96 heights
+			BandInfo: []BandInfo{{Scale: &scale, Offset: &offset}},
+		}
+		c.edit(&s)
+		data := write(t, s, newRamp(t, 16, 16, s.Bands, "int16"))
+		f, _ := open(t, data)
+		img := f.Main()
+		var z []float64
+		if tag, ok := img.Tag(geotiff.TagModelPixelScale); ok {
+			tie, _ := img.Tag(geotiff.TagModelTiepoint)
+			z = []float64{tag.Floats()[2], tie.Floats()[5]}
+		}
+		if !slices.Equal(z, c.z) {
+			t.Errorf("%s: Z values %v, want %v", name, z, c.z)
+		}
+		inZ := c.z != nil && c.z[0] != 0
+		if got := bytes.Contains(data, []byte(`role="scale"`)); got == inZ {
+			t.Errorf("%s: an item for the scale: %v", name, got)
+		}
+		wantScale, wantOffset := s.scaleOffset(0)
+		gotScale, _ := img.Scale(0)
+		if gotOffset, _ := img.Offset(0); gotScale != wantScale || gotOffset != wantOffset {
+			t.Errorf("%s: scale %v and offset %v, want %v and %v", name, gotScale, gotOffset, wantScale, wantOffset)
+		}
+
+		again, err := SpecFromImage(img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again.BlockSize = 16
+		if !bytes.Equal(write(t, again, NewImageSource(img)), data) {
+			t.Errorf("%s: a copy differs", name)
+		}
+	}
+}
+
 // A file reads back with the transform and the raster type its Spec gave, whatever
 // its keys say and whether or not it has a CRS.
 func TestPointRastersKeepTheirTransform(t *testing.T) {
