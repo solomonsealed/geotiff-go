@@ -1,9 +1,13 @@
 package geotiff
 
 import (
+	"cmp"
 	"encoding/xml"
 	"fmt"
+	"iter"
 	"math"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -22,7 +26,22 @@ type MetadataItem struct {
 }
 
 type gdalMetadata struct {
-	items []MetadataItem
+	items  []MetadataItem // in file order
+	byBand []int32        // the indices of items, sorted by band and then in file order
+}
+
+// of returns the items of a band, or of the dataset (-1), in file order. An image can
+// have 65,535 bands, and nothing but Limits.MaxTagBytes limits the items, so looking for
+// each band's among all of them takes too long.
+func (m *gdalMetadata) of(band int) iter.Seq[*MetadataItem] {
+	return func(yield func(*MetadataItem) bool) {
+		i := sort.Search(len(m.byBand), func(i int) bool { return m.items[m.byBand[i]].Sample >= band })
+		for _, k := range m.byBand[i:] {
+			if it := &m.items[k]; it.Sample != band || !yield(it) {
+				return
+			}
+		}
+	}
 }
 
 // parseGDALMetadata reads the XML of the GDAL_METADATA tag the way GDAL does.
@@ -199,7 +218,15 @@ func (img *Image) gdalMeta() *gdalMetadata {
 	img.metaOnce.Do(func() {
 		img.meta = &gdalMetadata{}
 		if t, ok := img.tag(TagGDALMetadata); ok {
-			img.meta.items = parseGDALMetadata(t.Text())
+			m := img.meta
+			m.items = parseGDALMetadata(t.Text())
+			m.byBand = make([]int32, len(m.items))
+			for i := range m.byBand {
+				m.byBand[i] = int32(i)
+			}
+			slices.SortFunc(m.byBand, func(a, b int32) int {
+				return cmp.Or(cmp.Compare(m.items[a].Sample, m.items[b].Sample), cmp.Compare(a, b))
+			})
 		}
 	})
 	return img.meta
@@ -269,8 +296,8 @@ func (img *Image) Metadata(domain string) map[string]string {
 			}
 		}
 	}
-	for _, it := range img.gdalMeta().items {
-		if it.Sample == -1 && strings.EqualFold(it.Domain, domain) {
+	for it := range img.gdalMeta().of(-1) {
+		if strings.EqualFold(it.Domain, domain) {
 			out[it.Name] = it.Value
 		}
 	}
@@ -279,8 +306,8 @@ func (img *Image) Metadata(domain string) map[string]string {
 
 // bandRole returns the value of a band's item with a role.
 func (img *Image) bandRole(band int, role string) (string, bool) {
-	for _, it := range img.Base().gdalMeta().items {
-		if it.Sample == band && strings.EqualFold(it.Role, role) {
+	for it := range img.Base().gdalMeta().of(band) {
+		if strings.EqualFold(it.Role, role) {
 			return it.Value, true
 		}
 	}
@@ -291,8 +318,8 @@ func (img *Image) bandRole(band int, role string) (string, bool) {
 // the default one), without the items that have a role.
 func (img *Image) BandMetadata(band int, domain string) map[string]string {
 	out := map[string]string{}
-	for _, it := range img.Base().gdalMeta().items {
-		if it.Sample == band && strings.EqualFold(it.Domain, domain) {
+	for it := range img.Base().gdalMeta().of(band) {
+		if strings.EqualFold(it.Domain, domain) {
 			switch strings.ToLower(it.Role) {
 			case "scale", "offset", "unittype", "description", "colorinterp":
 				continue
