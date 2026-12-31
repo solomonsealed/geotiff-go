@@ -32,7 +32,10 @@ package codec
 // LIABILITY, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
 // OF THIS SOFTWARE.
 
-import "sync"
+import (
+	"encoding/binary"
+	"sync"
+)
 
 const (
 	lzwBitsMin  = 9
@@ -204,35 +207,27 @@ func lzwEncode(dst, src []byte) []byte {
 	return dst
 }
 
-// lzwTable is the decoder's string table. Strings are chains of prefixes, and
-// each entry records the string's length and first byte.
-type lzwTable struct {
-	prefix [lzwTableSize]uint16
-	length [lzwTableSize]uint16
-	value  [lzwTableSize]byte
-	first  [lzwTableSize]byte
-}
+// lzwTable is the decoder's string table. Every string in it is in the output already:
+// it is the string of one code and the byte written after it. An entry holds where its
+// string starts in the output, above the 16 bits of its length.
+type lzwTable [lzwTableSize]uint64
 
-var lzwTables = sync.Pool{New: func() any {
-	t := new(lzwTable)
-	for i := range 256 {
-		t.length[i] = 1
-		t.value[i] = byte(i)
-		t.first[i] = byte(i)
-	}
-	return t
-}}
+var lzwTables = sync.Pool{New: func() any { return new(lzwTable) }}
 
-// copyString writes the first len(out) bytes of the string of a code.
-func (t *lzwTable) copyString(out []byte, code int) {
-	n := int(t.length[code])
-	for n > len(out) {
-		code = int(t.prefix[code])
-		n--
+// lzwCopy writes the string of n bytes at from again at op. The last of them may be
+// dst[op] itself: the string of the entry added a moment ago ends with its own first
+// byte. It may write up to seven bytes past the string, which the next one overwrites:
+// eight bytes at a time are faster than a call for strings this short.
+func lzwCopy(dst []byte, op, from, n int) {
+	if op+n+8 > len(dst) {
+		for i := range n {
+			dst[op+i] = dst[from+i]
+		}
+		return
 	}
-	for i := n - 1; i >= 0; i-- {
-		out[i] = t.value[code]
-		code = int(t.prefix[code])
+	dst[op] = dst[from]
+	for i := 0; i < n; i += 8 {
+		binary.LittleEndian.PutUint64(dst[op+i:], binary.LittleEndian.Uint64(dst[from+i:]))
 	}
 }
 
@@ -250,88 +245,87 @@ func lzwDecode(dst, src []byte) error {
 		nextdata uint64
 		nextbits int
 		pos      int
-		bitsLeft = uint64(len(src)) * 8
 		nbits    = lzwBitsMin
 		mask     = 1<<lzwBitsMin - 1
 		op       int
-		// As in libtiff: nothing can be added to the table before a clear
-		// code, so a stream must start with one. free < 0 marks the table as
-		// closed.
+		// free is the entry to add next. It is negative when none can be added: as
+		// in libtiff, before the first clear code and in a table that is full. Right
+		// after a clear code it is lzwCleared.
 		free    = -1
 		maxcode = mask - 1
-		old     = 0
+		// The string of the code before, in the output.
+		old, oldLen int
 	)
-	next := func() int {
-		if bitsLeft < uint64(nbits) {
-			return lzwEOI // not terminated with an end code
-		}
-		for nextbits < nbits {
-			nextdata = nextdata<<8 | uint64(src[pos])
-			pos++
-			nextbits += 8
+	const lzwCleared = -2
+	for {
+		if nextbits < nbits {
+			if pos+4 <= len(src) {
+				nextdata = nextdata<<32 | uint64(binary.BigEndian.Uint32(src[pos:]))
+				pos += 4
+				nextbits += 32
+			} else {
+				for ; nextbits < nbits && pos < len(src); pos++ {
+					nextdata = nextdata<<8 | uint64(src[pos])
+					nextbits += 8
+				}
+				if nextbits < nbits { // not terminated with an end code
+					return corrupt("LZW: not enough data (short %d bytes)", len(dst)-op)
+				}
+			}
 		}
 		nextbits -= nbits
-		bitsLeft -= uint64(nbits)
-		return int(nextdata>>nextbits) & mask
-	}
-	for {
-		code := next()
+		code := int(nextdata>>(nextbits&63)) & mask
 		switch {
 		case code == lzwEOI:
 			return corrupt("LZW: not enough data (short %d bytes)", len(dst)-op)
 		case code == lzwClear:
-			free = lzwFirst
+			free = lzwCleared
 			nbits = lzwBitsMin
 			mask = 1<<lzwBitsMin - 1
 			maxcode = mask - 1
-			for code == lzwClear {
-				code = next()
-			}
-			if code == lzwEOI {
-				return corrupt("LZW: not enough data (short %d bytes)", len(dst)-op)
-			}
-			if code > lzwEOI {
+			continue
+		case code > free:
+			// Only a byte can follow a clear code, and nothing a closed table.
+			if free != lzwCleared || code > lzwEOI {
 				return corrupt("LZW: code %d is not in the table", code)
 			}
+			free = lzwFirst
+		default:
+			// Add the previous string plus the first byte of this one, which is
+			// the byte written next.
+			t[free] = uint64(old)<<16 | uint64(oldLen+1)
+			free++
+			if free > maxcode {
+				if nbits < lzwBitsMax {
+					nbits++
+				}
+				mask = 1<<nbits - 1
+				maxcode = mask - 1
+				if free >= lzwTableSize {
+					free = -1 // only an end or clear code is valid now
+				}
+			}
+		}
+		old = op
+		if code < 256 {
 			dst[op] = byte(code)
+			oldLen = 1
 			op++
-			old = code
 			if op == len(dst) {
 				return nil
 			}
 			continue
-		case free < 0 || code > free:
-			return corrupt("LZW: code %d is not in the table", code)
 		}
-		// Add the previous string plus the first byte of this one.
-		if code == free {
-			t.value[free] = t.first[old]
-		} else {
-			t.value[free] = t.first[code]
+		from, n := int(t[code]>>16), int(t[code]&0xffff)
+		oldLen = n
+		if n > len(dst)-op {
+			n = len(dst) - op
 		}
-		t.prefix[free] = uint16(old)
-		t.first[free] = t.first[old]
-		t.length[free] = t.length[old] + 1
-		free++
-		if free > maxcode {
-			if nbits < lzwBitsMax {
-				nbits++
-			}
-			mask = 1<<nbits - 1
-			maxcode = mask - 1
-			if free >= lzwTableSize {
-				// Only an end or clear code is valid now.
-				free = -1
-			}
-		}
-		old = code
-		n := int(t.length[code])
-		if n >= len(dst)-op {
-			t.copyString(dst[op:], code)
+		lzwCopy(dst, op, from, n)
+		op += n
+		if op == len(dst) {
 			return nil
 		}
-		t.copyString(dst[op:op+n], code)
-		op += n
 	}
 }
 
@@ -342,18 +336,17 @@ func lzwDecodeCompat(dst, src []byte) error {
 	defer lzwTables.Put(t)
 
 	var (
-		nextdata uint64
-		nextbits int
-		pos      int
-		bitsLeft = uint64(len(src)) * 8
-		nbits    = lzwBitsMin
-		mask     = 1<<lzwBitsMin - 1
-		maxcode  = mask
-		free     = lzwFirst
-		op       int
-		old      = 0
+		nextdata    uint64
+		nextbits    int
+		pos         int
+		bitsLeft    = uint64(len(src)) * 8
+		nbits       = lzwBitsMin
+		mask        = 1<<lzwBitsMin - 1
+		maxcode     = mask
+		free        = lzwFirst
+		op          int
+		old, oldLen int
 	)
-	valid := func(code int) bool { return code < 256 || (code >= lzwFirst && code < free) }
 	next := func() int {
 		if bitsLeft < uint64(nbits) {
 			return lzwEOI
@@ -389,21 +382,14 @@ func lzwDecodeCompat(dst, src []byte) error {
 				return corrupt("LZW: code %d is not in the table", code)
 			}
 			dst[op] = byte(code)
+			old, oldLen = op, 1
 			op++
-			old = code
 			continue
 		}
 		if free >= lzwTableSize {
 			return corrupt("LZW: table overflow")
 		}
-		t.prefix[free] = uint16(old)
-		t.first[free] = t.first[old]
-		t.length[free] = t.length[old] + 1
-		if code < free && valid(code) {
-			t.value[free] = t.first[code]
-		} else {
-			t.value[free] = t.first[old]
-		}
+		t[free] = uint64(old)<<16 | uint64(oldLen+1)
 		free++
 		if free > maxcode {
 			if nbits < lzwBitsMax {
@@ -412,16 +398,19 @@ func lzwDecodeCompat(dst, src []byte) error {
 			mask = 1<<nbits - 1
 			maxcode = mask
 		}
-		if !valid(code) {
+		if code >= free {
 			return corrupt("LZW: code %d is not in the table", code)
 		}
-		old = code
-		n := int(t.length[code])
-		if n >= len(dst)-op {
-			t.copyString(dst[op:], code)
-			return nil
+		if code < 256 {
+			dst[op] = byte(code)
+			old, oldLen = op, 1
+			op++
+			continue
 		}
-		t.copyString(dst[op:op+n], code)
+		from, n := int(t[code]>>16), int(t[code]&0xffff)
+		old, oldLen = op, n
+		n = min(n, len(dst)-op)
+		lzwCopy(dst, op, from, n)
 		op += n
 	}
 	if op < len(dst) {
