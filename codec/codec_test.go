@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/klauspost/compress/zlib"
 )
 
 // testBlocks returns buffers of the kinds that exercise different paths of the
@@ -88,6 +90,95 @@ func TestDecodeCutOff(t *testing.T) {
 			t.Errorf("%s: no error for half a stream", Name(comp))
 		} else if !errors.Is(err, ErrCorrupt) {
 			t.Errorf("%s: %v is not ErrCorrupt", Name(comp), err)
+		}
+	}
+}
+
+// A Deflate stream can end in more ways than one. Some writers leave the checksum out,
+// cut it off or never finish the stream, and some put more rows into the last strip than
+// the image has left. All of those decode, as they do with zlib, but not a stream that is
+// damaged.
+func TestDeflateStreamEnds(t *testing.T) {
+	data := testBlocks()["runs"]
+	block := data[:4096]
+	encode := func(data []byte, end func(*zlib.Writer) error) []byte {
+		var b bytes.Buffer
+		w := zlib.NewWriter(&b)
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := end(w); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	wrongSum := func(enc []byte) []byte {
+		enc = bytes.Clone(enc)
+		enc[len(enc)-1] ^= 1
+		return enc
+	}
+	enc := encode(block, (*zlib.Writer).Close)
+	long := encode(data[:6000], (*zlib.Writer).Close)
+	for _, c := range []struct {
+		name string
+		src  []byte
+		ok   bool
+	}{
+		{"finished", enc, true},
+		{"with bytes after the checksum", append(bytes.Clone(enc), 1, 2, 3, 4, 5), true},
+		{"without a checksum", enc[:len(enc)-4], true},
+		{"with half a checksum", enc[:len(enc)-2], true},
+		{"never finished", encode(block, (*zlib.Writer).Flush), true},
+		{"with a wrong checksum", wrongSum(enc), false},
+		{"longer", long, true},
+		{"longer, without a checksum", long[:len(long)-4], true},
+		{"longer, with a wrong checksum", wrongSum(long), false},
+		{"longer, cut off", long[:len(long)-20], false},
+		// Only as much again as the block holds is read past it.
+		{"far longer, with a wrong checksum", wrongSum(encode(data[:12000], (*zlib.Writer).Close)), true},
+	} {
+		got := make([]byte, len(block))
+		err := Decode(Deflate, got, c.src, Params{})
+		if c.ok && err != nil || !c.ok && !errors.Is(err, ErrCorrupt) {
+			t.Errorf("a stream %s: got the error %v", c.name, err)
+		}
+		if c.ok && !bytes.Equal(got, block) {
+			t.Errorf("a stream %s: wrong data", c.name)
+		}
+	}
+}
+
+// A damaged Deflate block has to give an error and not wrong bytes. Adler-32 is a weak
+// checksum, so a few changes may get past it.
+func TestDeflateDamage(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	block := make([]byte, 128*128)
+	for i := range block {
+		block[i] = byte(i/128/8) + byte(rng.IntN(16))
+	}
+	enc, err := Encode(Deflate, nil, block, Params{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name   string
+		damage func(b []byte, at int)
+	}{
+		{"one changed bit", func(b []byte, at int) { b[at] ^= 1 << rng.IntN(8) }},
+		{"zeros from some byte on, as after a copy that broke off", func(b []byte, at int) { clear(b[at:]) }},
+	} {
+		const tries = 300
+		wrong := 0
+		got := make([]byte, len(block))
+		for range tries {
+			bad := bytes.Clone(enc)
+			c.damage(bad, 2+rng.IntN(len(bad)-6)) // between the header and the checksum
+			if err := Decode(Deflate, got, bad, Params{}); err == nil && !bytes.Equal(got, block) {
+				wrong++
+			}
+		}
+		if wrong > tries/100 {
+			t.Errorf("%s: %d of %d blocks decode to wrong bytes without an error", c.name, wrong, tries)
 		}
 	}
 }
