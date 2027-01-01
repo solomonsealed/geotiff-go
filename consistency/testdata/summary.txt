@@ -1,6 +1,6 @@
 darwin/arm64
-consistency: 1238 files, 1908 IFDs, 8888 block offsets and sizes, 1893 images and 5679 windows (20869062 pixels) identical, 43 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
-consistency: 1152 files validated by both validators, 223 messages identical
-consistency: 584 COGs written, 366 byte-identical to GDAL's, 218 value-identical, 584 passed both validators
+consistency: 1241 files, 1914 IFDs, 8903 block offsets and sizes, 1899 images and 5697 windows (20908711 pixels) identical, 43 masks identical, 9 files both refused, 5 reads both refused, 10 files refused by Go only as unsupported
+consistency: 1155 files validated by both validators, 223 messages identical
+consistency: 587 COGs written, 369 byte-identical to GDAL's, 218 value-identical, 587 passed both validators
 consistency: 264 built overview levels compared, 264 identical
 consistency: GeoKeys identical for 15446 EPSG codes

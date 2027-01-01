@@ -663,7 +663,12 @@ func (p *plan) mainTags() ([]*tagValue, error) {
 		}
 	}
 
-	if md := p.gdalMetadata(); md != "" {
+	dir, err := p.geoKeys()
+	if err != nil {
+		return nil, err
+	}
+	inZ := p.scaleInZ(dir)
+	if md := p.gdalMetadata(inZ); md != "" {
 		out = append(out, asciiTag(geotiff.TagGDALMetadata, md))
 	}
 	if s.NoData != nil {
@@ -676,13 +681,17 @@ func (p *plan) mainTags() ([]*tagValue, error) {
 
 	gt := s.Transform
 	if gt != ([6]float64{}) && gt != ([6]float64{0, 1, 0, 0, 0, 1}) {
-		if gt[2] == 0 && gt[4] == 0 && gt[5] < 0 {
-			tie := []float64{0, 0, 0, gt[0], gt[3], 0}
+		if northUp(gt) {
+			scale, offset := 0.0, 0.0
+			if inZ {
+				scale, offset = s.scaleOffset(0)
+			}
+			tie := []float64{0, 0, 0, gt[0], gt[3], offset}
 			if s.PixelIsPoint {
 				tie[3] += float64(gt[1]*0.5) + float64(gt[2]*0.5)
 				tie[4] += float64(gt[4]*0.5) + float64(gt[5]*0.5)
 			}
-			out = append(out, doubleTag(geotiff.TagModelPixelScale, gt[1], math.Abs(gt[5]), 0))
+			out = append(out, doubleTag(geotiff.TagModelPixelScale, gt[1], math.Abs(gt[5]), scale))
 			out = append(out, doubleTag(geotiff.TagModelTiepoint, tie...))
 		} else {
 			m := make([]float64, 16)
@@ -697,10 +706,6 @@ func (p *plan) mainTags() ([]*tagValue, error) {
 		}
 	}
 
-	dir, err := p.geoKeys()
-	if err != nil {
-		return nil, err
-	}
 	if dir != nil {
 		d, dbl, asc := dir.Encode()
 		out = append(out, &tagValue{id: geotiff.TagGeoKeyDirectory, typ: tiffTypeShort, count: uint64(len(d)), data: shorts(d...)})
@@ -712,6 +717,54 @@ func (p *plan) mainTags() ([]*tagValue, error) {
 		}
 	}
 	return out, nil
+}
+
+// northUp reports whether a transform goes into ModelPixelScale and ModelTiepoint,
+// and not into a matrix.
+func northUp(gt [6]float64) bool { return gt[2] == 0 && gt[4] == 0 && gt[5] < 0 }
+
+// scaleOffset returns a band's scale and offset, 1 and 0 where the Spec has none.
+func (s *Spec) scaleOffset(band int) (scale, offset float64) {
+	scale = 1
+	if band < len(s.BandInfo) {
+		if v := s.BandInfo[band].Scale; v != nil {
+			scale = *v
+		}
+		if v := s.BandInfo[band].Offset; v != nil {
+			offset = *v
+		}
+	}
+	return scale, offset
+}
+
+// scaleInZ reports whether the scale and offset go into the Z values of
+// ModelPixelScale and ModelTiepoint. GDAL writes them there for one band with a
+// vertical CRS, and reads them there if it knows the CRS and the scale isn't 0. In
+// any other case they are items of GDAL_METADATA, which GDAL always reads.
+func (p *plan) scaleInZ(dir *geokeys.Directory) bool {
+	s := p.spec
+	if s.Bands != 1 || !northUp(s.Transform) || !dir.HasVertical() {
+		return false
+	}
+	scale, offset := s.scaleOffset(0)
+	if finite := scale-scale == 0 && offset-offset == 0; !finite || scale == 0 {
+		return false
+	}
+	if datum, _ := dir.Short(geokeys.VerticalDatum); datum == 6030 {
+		return false // The ellipsoid of WGS 84, which GDAL takes for a 3-D CRS.
+	}
+	code, _ := dir.Short(geokeys.VerticalCRS)
+	if code == geokeys.UserDefined {
+		return true
+	}
+	// The table has units for a vertical CRS, and no model type.
+	d, err := geokeys.ForEPSG(code, geokeys.V11)
+	if err != nil {
+		return false
+	}
+	_, model := d.Short(geokeys.GTModelType)
+	_, units := d.Short(geokeys.GeogAngularUnits)
+	return !model && units
 }
 
 func (p *plan) geoKeys() (*geokeys.Directory, error) {
@@ -770,7 +823,7 @@ func sortedKeys(m map[string]string) []string {
 // band's items, scale, offset, unit and description, then how overviews were made.
 // Values are escaped twice, as GDAL does, and leading blanks dropped as
 // CPLParseNameValue drops them. It returns "" if there is nothing to write.
-func (p *plan) gdalMetadata() string {
+func (p *plan) gdalMetadata(scaleInZ bool) string {
 	s := p.spec
 	var b strings.Builder
 	item := func(name, value string, band int, role, domain string) {
@@ -811,14 +864,7 @@ func (p *plan) gdalMetadata() string {
 		for _, k := range sortedKeys(info.Metadata) {
 			item(k, trim(info.Metadata[k]), band, "", "")
 		}
-		scale, offset := 1.0, 0.0
-		if info.Scale != nil {
-			scale = *info.Scale
-		}
-		if info.Offset != nil {
-			offset = *info.Offset
-		}
-		if offset != 0 || scale != 1 {
+		if scale, offset := s.scaleOffset(band); !scaleInZ && (offset != 0 || scale != 1) {
 			item("OFFSET", strconv.FormatFloat(offset, 'g', 17, 64), band, "offset", "")
 			item("SCALE", strconv.FormatFloat(scale, 'g', 17, 64), band, "scale", "")
 		}

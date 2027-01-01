@@ -336,6 +336,28 @@ func (d *Directory) PixelIsPoint() bool {
 	return ok && v == RasterPixelIsPoint
 }
 
+// HasVertical reports whether the directory gives a vertical CRS beside a projected
+// or geographic one, with VerticalCRS, VerticalDatum or VerticalUnits. As in GDAL,
+// those keys don't count in GeoTIFF 1.0. GDAL also wants a code in VerticalCRS to be
+// that of a vertical CRS, which HasVertical doesn't check.
+func (d *Directory) HasVertical() bool {
+	if d == nil || d.Version == 1 && d.Revision == 1 && d.Minor == 0 {
+		return false
+	}
+	if m, _ := d.Short(GTModelType); m != ModelProjected && m != ModelGeographic {
+		return false
+	}
+	found := false
+	for _, id := range []uint16{VerticalCRS, VerticalDatum, VerticalUnits} {
+		v, _ := d.Short(id)
+		if v > UserDefined {
+			return false // GDAL ignores all three for one private code.
+		}
+		found = found || v != 0
+	}
+	return found
+}
+
 // Encode returns the values of the three tags, with keys sorted by ID as the
 // specification requires. Strings are joined with "|", each ending in one.
 // Doubles keep the order they were parsed in, which for GDAL's files is not the

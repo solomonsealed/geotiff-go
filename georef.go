@@ -106,6 +106,27 @@ func (img *Image) baseTransform() (gt [6]float64, ok bool) {
 	return [6]float64{0, 1, 0, 0, 0, 1}, false
 }
 
+// verticalScale returns the scale and offset in the Z values of ModelPixelScale and
+// ModelTiepoint, where GDAL writes them for one band with a vertical CRS, and reads
+// them before those in GDAL_METADATA. ok is false for a scale that is 0 or not
+// finite, which would leave nothing of the pixels.
+func (img *Image) verticalScale() (scale, offset float64, ok bool) {
+	base := img.Base()
+	if base.bands != 1 || !base.GeoKeys().HasVertical() {
+		return 0, 0, false
+	}
+	ps, _ := base.tag(TagModelPixelScale)
+	tp, _ := base.tag(TagModelTiepoint)
+	s, p := ps.Floats(), tp.Floats()
+	if len(s) < 3 || s[0] == 0 || s[1] == 0 || len(p) < 6 {
+		return 0, 0, false // not the tags that give the transform
+	}
+	// A height is (value - p[2])*scale + p[5].
+	scale, offset = s[2], p[5]-float64(p[2]*s[2])
+	finite := scale-scale == 0 && offset-offset == 0
+	return scale, offset, finite && scale != 0
+}
+
 // NoDataText returns the text of the GDAL_NODATA tag. An overview without the
 // tag gets its base image's.
 func (img *Image) NoDataText() (string, bool) {

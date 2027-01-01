@@ -53,6 +53,31 @@ func TestForEPSG(t *testing.T) {
 	}
 }
 
+func TestHasVertical(t *testing.T) {
+	for _, c := range []struct {
+		code int
+		v    Version
+		want bool
+	}{
+		{9707, V11, true},   // WGS 84 with EGM96 heights
+		{5555, V11, true},   // UTM zone 32N with DHHN92 heights
+		{9707, V10, false},  // GDAL drops the vertical keys of GeoTIFF 1.0
+		{32610, V11, false}, // UTM zone 10N
+		{5773, V11, false},  // EGM96 heights alone
+	} {
+		d, err := ForEPSG(c.code, c.v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.HasVertical(); got != c.want {
+			t.Errorf("EPSG:%d in GeoTIFF 1.%d: %v", c.code, c.v, got)
+		}
+	}
+	if (*Directory)(nil).HasVertical() {
+		t.Error("no directory has a vertical CRS")
+	}
+}
+
 func TestEPSGCodes(t *testing.T) {
 	codes, err := EPSGCodes()
 	if err != nil {
