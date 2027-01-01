@@ -79,8 +79,8 @@ type Limits struct {
 	// which is 16 million tiles, or 16 MiB in WebAssembly, which is a million.
 	MaxBlockArrayBytes int64
 	// MaxBlockBytes is the largest decoded tile or strip. Of an uncompressed
-	// one, only the rows of the window are read and count. The tiles of one
-	// request are decoded at once only as far as they fit in it together. The
+	// one, only the rows of the window are read and count. A read fetches and
+	// decodes tiles at once only as far as they fit in it together. The
 	// default is 1 GiB, or 32 MiB in WebAssembly.
 	MaxBlockBytes int64
 	// MaxDecodedBytes is the largest result of one read. The default is
