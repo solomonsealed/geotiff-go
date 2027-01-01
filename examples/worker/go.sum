@@ -2,7 +2,7 @@ github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXl
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/solomonsealed/icechunk-go v0.4.0 h1:XyzMJJMoa04/C1gXLkwPzvEzjMEOCEwyQHPjfS581/Q=
 github.com/solomonsealed/icechunk-go v0.4.0/go.mod h1:ERG0rYw2GoM5Wsm/TLAiQF/U+OGx7ivL5uKf0/MdszY=
-github.com/solomonsealed/zarr-go v0.4.0 h1:9G5R6e7VQM0Gs/tidqBKHgcyOQ/oyIPwkbKmwzqI25Y=
-github.com/solomonsealed/zarr-go v0.4.0/go.mod h1:T9GvNB6tTzTfraO/kNZ7CUDOHrs1ECQjh/c1qTVTQlk=
+github.com/solomonsealed/zarr-go v0.5.0 h1:P9+CErLk9RkZ07Es4Zj74apmYBMJT9pRCkxF4m8wxqI=
+github.com/solomonsealed/zarr-go v0.5.0/go.mod h1:T9GvNB6tTzTfraO/kNZ7CUDOHrs1ECQjh/c1qTVTQlk=
 github.com/ulikunitz/xz v0.5.18 h1:N5hrSL8tezzRkkJpxFtrPuyyHI18rRDtjN/lbDhuKT0=
 github.com/ulikunitz/xz v0.5.18/go.mod h1:H9Rt/W6/Qj27PGauhQc6nfCDy7vHpzsOThBSaYDoEhw=
