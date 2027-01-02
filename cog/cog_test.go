@@ -34,7 +34,6 @@ type ramp struct {
 	reads                atomic.Int64
 	maxRead              atomic.Int64
 	levels               []Size
-	mask                 bool
 }
 
 func newRamp(t testing.TB, w, h, bands int, dt string) *ramp {

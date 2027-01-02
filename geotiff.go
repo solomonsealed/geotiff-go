@@ -148,11 +148,10 @@ type File struct {
 	key   string
 	opts  Options
 
-	order   binary.ByteOrder
-	big     bool
-	first   int64
-	ghost   map[string]string
-	ghostOK bool
+	order binary.ByteOrder
+	big   bool
+	first int64
+	ghost map[string]string
 
 	images   []*Image
 	warnings []string

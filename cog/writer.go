@@ -74,7 +74,6 @@ type writer struct {
 	builder     *builder
 	concurrency int
 	pos         int64
-	scratch     []byte
 }
 
 // writeAll reserves the header region and writes every tile in file order.

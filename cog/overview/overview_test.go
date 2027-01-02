@@ -88,7 +88,6 @@ func TestAverageNoData(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 	// An average landing on nodata moves off it.
-	src = []byte{7, 7, 7, 7}
 	got = run(t, Params{Method: Average, DataType: "uint8", SrcWidth: 2, SrcHeight: 2, DstWidth: 1, DstHeight: 1, NoData: 8.0}, []byte{8 - 1, 9, 8 - 1, 9}, nil)
 	if got[0] != 9 {
 		t.Fatalf("landed on nodata: %v", got)
